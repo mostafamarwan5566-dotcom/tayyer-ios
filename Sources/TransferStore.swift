@@ -12,6 +12,8 @@ final class TransferStore: ObservableObject {
     @Published var errorMessage: String?
 
     let server = LocalServer()
+    private var wantsServer = false
+    private var paused = false
 
     init() {
         server.onUpload = { [weak self] _ in
@@ -41,6 +43,8 @@ final class TransferStore: ObservableObject {
 
     func start() {
         guard !isRunning else { return }
+        wantsServer = true
+        paused = false
         pin = String(format: "%04d", Int.random(in: 0...9999))
         server.start(pin: pin) { [weak self] port in
             DispatchQueue.main.async {
@@ -58,9 +62,36 @@ final class TransferStore: ObservableObject {
     }
 
     func stop() {
+        wantsServer = false
+        paused = false
         isRunning = false
         server.stop()
         UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    /// iOS suspends the listener in the background. Pause it ourselves and
+    /// restore it on the same port/PIN so the QR link stays valid.
+    func handleBackground() {
+        guard wantsServer, isRunning, !paused else { return }
+        paused = true
+        server.pause()
+    }
+
+    func handleForeground() {
+        guard wantsServer, paused else { return }
+        paused = false
+        server.resume { [weak self] bound in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if bound {
+                    self.errorMessage = nil
+                } else {
+                    self.errorMessage = "السيرفر وقف. اقفله وشغّله تانى من الزرار."
+                    self.isRunning = false
+                    UIApplication.shared.isIdleTimerDisabled = false
+                }
+            }
+        }
     }
 
     func add(urls: [URL]) {

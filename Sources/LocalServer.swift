@@ -11,6 +11,7 @@ final class LocalServer {
     private var connections: [ObjectIdentifier: HTTPConnection] = [:]
     private(set) var port: UInt16 = 8787
     private(set) var pin: String = ""
+    private(set) var isListening = false
 
     var onUpload: ((TransferFile) -> Void)?
     var onText: ((String) -> Void)?
@@ -18,17 +19,47 @@ final class LocalServer {
     func start(pin: String, completion: @escaping (UInt16?) -> Void) {
         stop()
         self.pin = pin
-        tryPorts(Array(8787...8799), completion: completion)
+        listen(ports: Array(8787...8799), pin: pin, completion: completion)
     }
 
     func stop() {
+        pause()
+        pin = ""
+    }
+
+    /// Stops the listener but keeps the port and PIN, so the QR link stays the
+    /// same when the app comes back from the background.
+    func pause() {
         queue.sync {
-            listener?.cancel()
-            listener = nil
-            let open = connections.values
-            connections.removeAll()
-            open.forEach { $0.close() }
+            cancelAll()
         }
+    }
+
+    func resume(completion: @escaping (Bool) -> Void) {
+        guard !pin.isEmpty else {
+            completion(false)
+            return
+        }
+        if isListening {
+            completion(true)
+            return
+        }
+        let expected = port
+        queue.sync {
+            cancelAll()
+        }
+        listen(ports: [expected], pin: pin) { bound in
+            completion(bound != nil)
+        }
+    }
+
+    private func cancelAll() {
+        listener?.cancel()
+        listener = nil
+        isListening = false
+        let open = connections.values
+        connections.removeAll()
+        open.forEach { $0.close() }
     }
 
     func isAuthorized(_ query: [String: String]) -> Bool {
@@ -60,14 +91,14 @@ final class LocalServer {
 
     // MARK: private
 
-    private func tryPorts(_ ports: [UInt16], completion: @escaping (UInt16?) -> Void) {
+    private func listen(ports: [UInt16], pin: String, completion: @escaping (UInt16?) -> Void) {
         guard let port = ports.first else {
             completion(nil)
             return
         }
         let rest = Array(ports.dropFirst())
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
-            tryPorts(rest, completion: completion)
+            listen(ports: rest, pin: pin, completion: completion)
             return
         }
 
@@ -76,17 +107,27 @@ final class LocalServer {
         do {
             let listener = try NWListener(using: parameters, on: nwPort)
             listener.service = NWListener.Service(name: "Tayyer", type: "_tayyer._tcp")
+            let box = BindBox()
             listener.stateUpdateHandler = { [weak self, weak listener] state in
                 guard let self = self, let listener = listener else { return }
                 switch state {
                 case .ready:
+                    box.bound = true
                     self.port = port
+                    self.isListening = true
                     completion(port)
                 case .failed:
                     if self.listener === listener {
                         listener.cancel()
                         self.listener = nil
-                        self.tryPorts(rest, completion: completion)
+                        self.isListening = false
+                        if !box.bound {
+                            if !rest.isEmpty {
+                                self.listen(ports: rest, pin: pin, completion: completion)
+                            } else {
+                                completion(nil)
+                            }
+                        }
                     }
                 default:
                     break
@@ -110,9 +151,13 @@ final class LocalServer {
             self.listener = listener
             listener.start(queue: queue)
         } catch {
-            tryPorts(rest, completion: completion)
+            listen(ports: rest, pin: pin, completion: completion)
         }
     }
+}
+
+private final class BindBox {
+    var bound = false
 }
 
 final class HTTPConnection {

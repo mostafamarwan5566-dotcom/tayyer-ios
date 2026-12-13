@@ -2,6 +2,7 @@ import PhotosUI
 import QuickLook
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 enum Theme {
     static let bg = Color(red: 0.043, green: 0.067, blue: 0.090)
@@ -15,6 +16,7 @@ enum Theme {
 
 struct RootView: View {
     @StateObject private var store = TransferStore()
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var showFiles = false
     @State private var showPhotos = false
@@ -84,6 +86,16 @@ struct RootView: View {
             Button("تمام", role: .cancel) {}
         } message: {
             Text("افتح تطبيق الملفات يدويًا وروح على On My iPhone ثم Tayyer.")
+        }
+        .onChange(of: scenePhase) { phase in
+            switch phase {
+            case .background:
+                store.handleBackground()
+            case .active:
+                store.handleForeground()
+            default:
+                break
+            }
         }
         .overlay(alignment: .bottom) {
             toastView
@@ -465,10 +477,26 @@ struct RootView: View {
         Task {
             var imported: [URL] = []
             for item in items {
-                if let movie = try? await item.loadTransferable(type: ImportedMovie.self) {
-                    imported.append(movie.url)
+                let isMovie = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
+                if isMovie {
+                    if let movie = try? await item.loadTransferable(type: ImportedMovie.self) {
+                        imported.append(movie.url)
+                        continue
+                    }
                 } else if let image = try? await item.loadTransferable(type: ImportedImage.self) {
                     imported.append(image.url)
+                    continue
+                }
+
+                // Fallback for items whose file representation isn't offered.
+                if let data = try? await item.loadTransferable(type: Data.self) {
+                    let ext = item.supportedContentTypes.first?.preferredFilenameExtension
+                        ?? (isMovie ? "mov" : "jpg")
+                    let url = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("tayyer-\(UUID().uuidString).\(ext)")
+                    if (try? data.write(to: url)) != nil {
+                        imported.append(url)
+                    }
                 }
             }
             await MainActor.run {
@@ -477,7 +505,7 @@ struct RootView: View {
                 if !imported.isEmpty {
                     showToast("اتضاف \(imported.count) ملف")
                 } else {
-                    showToast("مقدرتش أقرا الصور المختارة")
+                    showToast("مقدرتش أقرا الصور المختارة — جرّب تضيفها من تطبيق الملفات")
                 }
             }
         }

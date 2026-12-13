@@ -36,6 +36,9 @@ struct RootView: View {
                     if let incoming = store.incoming {
                         incomingCard(incoming)
                     }
+                    if let importing = store.importing {
+                        importingCard(importing)
+                    }
                     outboxCard
                     inboxCard
                     if !store.clipboardText.isEmpty {
@@ -58,8 +61,7 @@ struct RootView: View {
         ) { result in
             switch result {
             case let .success(urls):
-                store.add(urls: urls)
-                if !urls.isEmpty { showToast("اتضاف \(urls.count) ملف") }
+                store.importFiles(urls)
             case let .failure(error):
                 showToast(error.localizedDescription)
             }
@@ -259,6 +261,67 @@ struct RootView: View {
             Text("\(ByteCountFormatter.string(fromByteCount: Int64(transfer.received), countStyle: .file)) من \(ByteCountFormatter.string(fromByteCount: Int64(transfer.total), countStyle: .file))")
                 .font(.caption2)
                 .foregroundColor(Theme.muted)
+        }
+        .padding(16)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Theme.accent.opacity(0.25), lineWidth: 1)
+        )
+    }
+
+    private func importingCard(_ task: ImportTaskState) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(
+                    task.preparing ? "بيتم تجهيز الملف" : "بيتنقل للإرسال",
+                    systemImage: "arrow.up.circle"
+                )
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(.white)
+                Spacer()
+                if !task.preparing && task.bytes > 0 {
+                    Text("\(Int(task.ratio * 100))%")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(Theme.accent)
+                }
+            }
+            Text(task.name)
+                .font(.caption)
+                .foregroundColor(Theme.muted)
+                .lineLimit(1)
+
+            if task.preparing || task.bytes == 0 {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(Theme.accent)
+            } else {
+                GeometryReader { geometry in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.08))
+                        Capsule()
+                            .fill(Theme.accent)
+                            .frame(width: max(6, geometry.size.width * CGFloat(task.ratio)))
+                    }
+                }
+                .frame(height: 6)
+            }
+
+            HStack {
+                Text(
+                    task.preparing
+                    ? "ملف \(task.index) من \(task.total)"
+                    : "\(ByteCountFormatter.string(fromByteCount: task.received, countStyle: .file)) من \(ByteCountFormatter.string(fromByteCount: task.bytes, countStyle: .file))"
+                )
+                .font(.caption2)
+                .foregroundColor(Theme.muted)
+                Spacer()
+                if task.total > 1 && !task.preparing {
+                    Text("ملف \(task.index) من \(task.total)")
+                        .font(.caption2)
+                        .foregroundColor(Theme.muted)
+                }
+            }
         }
         .padding(16)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -518,9 +581,17 @@ struct RootView: View {
 
     private func importPhotoItems(_ items: [PhotosPickerItem]) {
         guard !items.isEmpty else { return }
+        store.beginPreparing(name: "تجهيز الصور…", index: 1, total: items.count)
         Task {
             var imported: [URL] = []
-            for item in items {
+            for (index, item) in items.enumerated() {
+                await MainActor.run {
+                    store.beginPreparing(
+                        name: "تجهيز عنصر \(index + 1) من \(items.count)",
+                        index: index + 1,
+                        total: items.count
+                    )
+                }
                 let isMovie = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
                 if isMovie {
                     if let movie = try? await item.loadTransferable(type: ImportedMovie.self) {
@@ -544,12 +615,12 @@ struct RootView: View {
                 }
             }
             await MainActor.run {
-                store.add(urls: imported)
                 photoItems = []
-                if !imported.isEmpty {
-                    showToast("اتضاف \(imported.count) ملف")
-                } else {
+                if imported.isEmpty {
+                    store.finishPreparing()
                     showToast("مقدرتش أقرا الصور المختارة — جرّب تضيفها من تطبيق الملفات")
+                } else {
+                    store.importFiles(imported)
                 }
             }
         }

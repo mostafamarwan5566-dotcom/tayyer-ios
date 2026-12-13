@@ -8,6 +8,19 @@ struct IncomingTransfer: Equatable {
     let total: Int
 }
 
+struct ImportTaskState: Equatable {
+    var name: String
+    var index: Int
+    var total: Int
+    var received: Int64
+    var bytes: Int64
+    var preparing: Bool
+
+    var ratio: Double {
+        bytes > 0 ? min(1, Double(received) / Double(bytes)) : 0
+    }
+}
+
 final class TransferStore: ObservableObject {
     @Published private(set) var outbox: [TransferFile] = []
     @Published private(set) var inbox: [TransferFile] = []
@@ -17,9 +30,11 @@ final class TransferStore: ObservableObject {
     @Published var port: UInt16 = 8787
     @Published var errorMessage: String?
     @Published var incoming: IncomingTransfer?
+    @Published var importing: ImportTaskState?
 
     let server = LocalServer()
     private var wantsServer = false
+    private let importQueue = DispatchQueue(label: "tayyer.import", qos: .utility)
 
     init() {
         server.onUpload = { [weak self] _ in
@@ -51,6 +66,8 @@ final class TransferStore: ObservableObject {
         outbox = Paths.files(in: Paths.outbox)
         inbox = Paths.files(in: Paths.inbox)
     }
+
+    // MARK: server
 
     func start() {
         guard !isRunning else { return }
@@ -101,20 +118,137 @@ final class TransferStore: ObservableObject {
         }
     }
 
-    func add(urls: [URL]) {
-        for url in urls {
-            importFile(url)
-        }
-        refresh()
+    // MARK: importing (phone -> computer)
+
+    /// Shown while Photos is still preparing iCloud items, before files exist.
+    func beginPreparing(name: String, index: Int, total: Int) {
+        importing = ImportTaskState(
+            name: name,
+            index: index,
+            total: total,
+            received: 0,
+            bytes: 0,
+            preparing: true
+        )
     }
 
-    func importFile(_ url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let name = url.lastPathComponent.isEmpty ? "ملف" : url.lastPathComponent
-        let target = Paths.unique(in: Paths.outbox, name: name)
-        try? FileManager.default.copyItem(at: url, to: target)
+    func finishPreparing() {
+        if importing?.preparing == true {
+            importing = nil
+        }
     }
+
+    func importFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        let total = urls.count
+        if let first = urls.first {
+            importing = ImportTaskState(
+                name: Self.displayName(first),
+                index: 1,
+                total: total,
+                received: 0,
+                bytes: Self.fileSize(first),
+                preparing: false
+            )
+        }
+        importQueue.async { [weak self] in
+            guard let self = self else { return }
+            for (index, url) in urls.enumerated() {
+                let scoped = url.startAccessingSecurityScopedResource()
+                let name = Self.displayName(url)
+                let size = Self.fileSize(url)
+                DispatchQueue.main.async {
+                    self.importing = ImportTaskState(
+                        name: name,
+                        index: index + 1,
+                        total: total,
+                        received: 0,
+                        bytes: size,
+                        preparing: false
+                    )
+                }
+                let target = Paths.unique(in: Paths.outbox, name: name)
+                do {
+                    try Self.copyFile(from: url, to: target) { copied in
+                        DispatchQueue.main.async {
+                            guard var current = self.importing else { return }
+                            current.received = copied
+                            self.importing = current
+                        }
+                    }
+                } catch {
+                    try? FileManager.default.removeItem(at: target)
+                }
+                if scoped {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+            DispatchQueue.main.async {
+                self.importing = nil
+                self.refresh()
+            }
+        }
+    }
+
+    // Kept for the file importer call site.
+    func add(urls: [URL]) {
+        importFiles(urls)
+    }
+
+    private static func displayName(_ url: URL) -> String {
+        let name = url.lastPathComponent
+        return name.isEmpty ? "ملف" : name
+    }
+
+    private static func fileSize(_ url: URL) -> Int64 {
+        (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+    }
+
+    private static func copyFile(
+        from source: URL,
+        to target: URL,
+        progress: @escaping (Int64) -> Void
+    ) throws {
+        guard let input = InputStream(url: source),
+              let output = OutputStream(url: target, append: false) else {
+            throw NSError(domain: "Tayyer", code: 1)
+        }
+        input.open()
+        output.open()
+        defer {
+            input.close()
+            output.close()
+        }
+        let bufferSize = 256 * 1024
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        defer { buffer.deallocate() }
+
+        var copied: Int64 = 0
+        var reported: Int64 = 0
+        while true {
+            let read = input.read(buffer, maxLength: bufferSize)
+            if read < 0 {
+                throw input.streamError ?? NSError(domain: "Tayyer", code: 2)
+            }
+            if read == 0 { break }
+            var written = 0
+            while written < read {
+                let count = output.write(buffer.advanced(by: written), maxLength: read - written)
+                if count <= 0 {
+                    throw output.streamError ?? NSError(domain: "Tayyer", code: 3)
+                }
+                written += count
+            }
+            copied += Int64(read)
+            if copied - reported >= 512 * 1024 {
+                reported = copied
+                progress(copied)
+            }
+        }
+        progress(copied)
+    }
+
+    // MARK: files
 
     func removeFromOutbox(_ file: TransferFile) {
         try? FileManager.default.removeItem(at: file.url)

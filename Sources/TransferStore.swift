@@ -1,0 +1,105 @@
+import Foundation
+import SwiftUI
+import UIKit
+
+final class TransferStore: ObservableObject {
+    @Published private(set) var outbox: [TransferFile] = []
+    @Published private(set) var inbox: [TransferFile] = []
+    @Published var clipboardText = ""
+    @Published var isRunning = false
+    @Published var pin = ""
+    @Published var port: UInt16 = 8787
+    @Published var errorMessage: String?
+
+    let server = LocalServer()
+
+    init() {
+        server.onUpload = { [weak self] _ in
+            self?.refresh()
+        }
+        server.onText = { [weak self] text in
+            guard let self = self else { return }
+            self.clipboardText = text
+            UIPasteboard.general.string = text
+        }
+        refresh()
+    }
+
+    var address: String? {
+        NetworkInfo.wifiAddress()
+    }
+
+    var url: String? {
+        guard isRunning, let address = address else { return nil }
+        return "http://\(address):\(port)/?k=\(pin)"
+    }
+
+    func refresh() {
+        outbox = Paths.files(in: Paths.outbox)
+        inbox = Paths.files(in: Paths.inbox)
+    }
+
+    func start() {
+        guard !isRunning else { return }
+        pin = String(format: "%04d", Int.random(in: 0...9999))
+        server.start(pin: pin) { [weak self] port in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let port = port {
+                    self.port = port
+                    self.isRunning = true
+                    self.errorMessage = nil
+                    UIApplication.shared.isIdleTimerDisabled = true
+                } else {
+                    self.errorMessage = "مش قادر أشغّل السيرفر. اتأكد إن الواي فاي شغال وجرّب تانى."
+                }
+            }
+        }
+    }
+
+    func stop() {
+        isRunning = false
+        server.stop()
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    func add(urls: [URL]) {
+        for url in urls {
+            importFile(url)
+        }
+        refresh()
+    }
+
+    func importFile(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let name = url.lastPathComponent.isEmpty ? "ملف" : url.lastPathComponent
+        let target = Paths.unique(in: Paths.outbox, name: name)
+        try? FileManager.default.copyItem(at: url, to: target)
+    }
+
+    func removeFromOutbox(_ file: TransferFile) {
+        try? FileManager.default.removeItem(at: file.url)
+        refresh()
+    }
+
+    func removeFromInbox(_ file: TransferFile) {
+        try? FileManager.default.removeItem(at: file.url)
+        refresh()
+    }
+
+    func clearInbox() {
+        for file in inbox {
+            try? FileManager.default.removeItem(at: file.url)
+        }
+        refresh()
+    }
+
+    func copyClipboardText() {
+        UIPasteboard.general.string = clipboardText
+    }
+
+    func dismissClipboard() {
+        clipboardText = ""
+    }
+}

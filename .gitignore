@@ -1,0 +1,10 @@
+.DS_Store
+build/
+DerivedData/
+Payload/
+*.ipa
+xcuserdata/
+*.xcodeproj
+Vendor/
+dist/
+Sources/Info.plist

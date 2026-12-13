@@ -229,7 +229,9 @@ final class HTTPConnection {
                 self.consume(data)
             }
             if error != nil {
-                self.close()
+                if !self.stopReading {
+                    self.close()
+                }
                 return
             }
             if isComplete {
@@ -533,9 +535,8 @@ final class HTTPConnection {
 
     private func sendChunk(handle: FileHandle, remaining: Int) {
         guard !closed else { return }
-        if remaining <= 0 {
-            connection.send(content: nil, contentContext: .defaultMessage, isComplete: true,
-                            completion: .contentProcessed { [weak self] _ in self?.close() })
+        guard remaining > 0 else {
+            close()
             return
         }
         let wanted = min(remaining, 256 * 1024)
@@ -543,15 +544,29 @@ final class HTTPConnection {
             close()
             return
         }
-        connection.send(content: chunk, contentContext: .defaultMessage, isComplete: false,
-                        completion: .contentProcessed { [weak self] error in
-            guard let self = self, !self.closed else { return }
-            if error != nil {
-                self.close()
-                return
+        let isLast = chunk.count >= remaining
+        connection.send(
+            content: chunk,
+            contentContext: isLast ? .finalMessage : .defaultMessage,
+            isComplete: isLast,
+            completion: .contentProcessed { [weak self] error in
+                guard let self = self, !self.closed else { return }
+                if error != nil {
+                    self.close()
+                    return
+                }
+                if isLast {
+                    // Let the transport flush the final bytes before tearing
+                    // the socket down; an immediate cancel can reset the
+                    // stream and make browsers report a failed download.
+                    self.server.queue.asyncAfter(deadline: .now() + 0.25) {
+                        self.close()
+                    }
+                } else {
+                    self.sendChunk(handle: handle, remaining: remaining - chunk.count)
+                }
             }
-            self.sendChunk(handle: handle, remaining: remaining - chunk.count)
-        })
+        )
     }
 
     // MARK: - responses
@@ -574,8 +589,13 @@ final class HTTPConnection {
         head += "Connection: close\r\n\r\n"
         var packet = Data(head.utf8)
         packet.append(body)
-        connection.send(content: packet, contentContext: .defaultMessage, isComplete: true,
-                        completion: .contentProcessed { [weak self] _ in self?.close() })
+        connection.send(content: packet, contentContext: .finalMessage, isComplete: true,
+                        completion: .contentProcessed { [weak self] _ in
+            guard let self = self else { return }
+            self.server.queue.asyncAfter(deadline: .now() + 0.2) {
+                self.close()
+            }
+        })
     }
 
     private static func reason(_ status: Int) -> String {

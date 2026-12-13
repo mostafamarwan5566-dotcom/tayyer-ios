@@ -12,12 +12,14 @@ struct ImportTaskState: Equatable {
     var name: String
     var index: Int
     var total: Int
-    var received: Int64
-    var bytes: Int64
+    var fileReceived: Int64
+    var fileBytes: Int64
+    var overallReceived: Int64
+    var overallBytes: Int64
     var preparing: Bool
 
     var ratio: Double {
-        bytes > 0 ? min(1, Double(received) / Double(bytes)) : 0
+        overallBytes > 0 ? min(1, Double(overallReceived) / Double(overallBytes)) : 0
     }
 }
 
@@ -34,7 +36,7 @@ final class TransferStore: ObservableObject {
 
     let server = LocalServer()
     private var wantsServer = false
-    private let importQueue = DispatchQueue(label: "tayyer.import", qos: .utility)
+    private let importQueue = DispatchQueue(label: "tayyer.import", qos: .userInitiated)
 
     init() {
         server.onUpload = { [weak self] _ in
@@ -126,8 +128,10 @@ final class TransferStore: ObservableObject {
             name: name,
             index: index,
             total: total,
-            received: 0,
-            bytes: 0,
+            fileReceived: 0,
+            fileBytes: 0,
+            overallReceived: 0,
+            overallBytes: 0,
             preparing: true
         )
     }
@@ -138,51 +142,87 @@ final class TransferStore: ObservableObject {
         }
     }
 
+    /// Copies every selected item at once (up to three disks at a time) and
+    /// reports one smooth progress bar across the whole batch.
     func importFiles(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         let total = urls.count
-        if let first = urls.first {
-            importing = ImportTaskState(
-                name: Self.displayName(first),
-                index: 1,
-                total: total,
-                received: 0,
-                bytes: Self.fileSize(first),
-                preparing: false
-            )
-        }
+        let firstName = Self.displayName(urls[0])
+        importing = ImportTaskState(
+            name: firstName,
+            index: 1,
+            total: total,
+            fileReceived: 0,
+            fileBytes: Self.fileSize(urls[0]),
+            overallReceived: 0,
+            overallBytes: 0,
+            preparing: false
+        )
+
         importQueue.async { [weak self] in
             guard let self = self else { return }
-            for (index, url) in urls.enumerated() {
-                let scoped = url.startAccessingSecurityScopedResource()
-                let name = Self.displayName(url)
-                let size = Self.fileSize(url)
-                DispatchQueue.main.async {
-                    self.importing = ImportTaskState(
-                        name: name,
-                        index: index + 1,
-                        total: total,
-                        received: 0,
-                        bytes: size,
-                        preparing: false
-                    )
-                }
-                let target = Paths.unique(in: Paths.outbox, name: name)
-                do {
-                    try Self.copyFile(from: url, to: target) { copied in
-                        DispatchQueue.main.async {
-                            guard var current = self.importing else { return }
-                            current.received = copied
-                            self.importing = current
-                        }
-                    }
-                } catch {
-                    try? FileManager.default.removeItem(at: target)
-                }
-                if scoped {
-                    url.stopAccessingSecurityScopedResource()
+            let sizes = urls.map { Self.fileSize($0) }
+            let overallTotal = sizes.reduce(0, +)
+            var received = [Int64](repeating: 0, count: total)
+            let lock = NSLock()
+
+            DispatchQueue.main.async {
+                if var state = self.importing {
+                    state.overallBytes = overallTotal
+                    self.importing = state
                 }
             }
+
+            let group = DispatchGroup()
+            let semaphore = DispatchSemaphore(value: 3)
+
+            for (index, url) in urls.enumerated() {
+                semaphore.wait()
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    let name = Self.displayName(url)
+                    let size = sizes[index]
+                    DispatchQueue.main.async {
+                        if var state = self.importing {
+                            state.name = name
+                            state.index = index + 1
+                            state.fileBytes = size
+                            state.fileReceived = 0
+                            self.importing = state
+                        }
+                    }
+
+                    let target = Paths.unique(in: Paths.outbox, name: name)
+                    do {
+                        try Self.copyFile(from: url, to: target) { copied in
+                            lock.lock()
+                            received[index] = copied
+                            let sum = received.reduce(0, +)
+                            lock.unlock()
+                            DispatchQueue.main.async {
+                                if var state = self.importing {
+                                    state.name = name
+                                    state.index = index + 1
+                                    state.fileReceived = copied
+                                    state.overallReceived = sum
+                                    self.importing = state
+                                }
+                            }
+                        }
+                    } catch {
+                        try? FileManager.default.removeItem(at: target)
+                    }
+
+                    if scoped {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                    semaphore.signal()
+                    group.leave()
+                }
+            }
+
+            group.wait()
             DispatchQueue.main.async {
                 self.importing = nil
                 self.refresh()
@@ -240,7 +280,7 @@ final class TransferStore: ObservableObject {
                 written += count
             }
             copied += Int64(read)
-            if copied - reported >= 512 * 1024 {
+            if copied - reported >= 256 * 1024 {
                 reported = copied
                 progress(copied)
             }

@@ -333,9 +333,7 @@ enum WebPage {
   }
 
   async function uploadAll(files) {
-    for (const file of files) {
-      await upload(file);
-    }
+    await Promise.all(files.map((file) => upload(file)));
   }
 
   drop.addEventListener('click', () => pick.click());

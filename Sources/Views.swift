@@ -278,7 +278,7 @@ struct RootView: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundColor(.white)
                 Spacer()
-                if !task.preparing && task.bytes > 0 {
+                if !task.preparing && task.overallBytes > 0 {
                     Text("\(Int(task.ratio * 100))%")
                         .font(.caption.weight(.bold))
                         .foregroundColor(Theme.accent)
@@ -289,7 +289,7 @@ struct RootView: View {
                 .foregroundColor(Theme.muted)
                 .lineLimit(1)
 
-            if task.preparing || task.bytes == 0 {
+            if task.preparing || task.overallBytes == 0 {
                 ProgressView()
                     .progressViewStyle(.linear)
                     .tint(Theme.accent)
@@ -308,8 +308,8 @@ struct RootView: View {
             HStack {
                 Text(
                     task.preparing
-                    ? "ملف \(task.index) من \(task.total)"
-                    : "\(ByteCountFormatter.string(fromByteCount: task.received, countStyle: .file)) من \(ByteCountFormatter.string(fromByteCount: task.bytes, countStyle: .file))"
+                    ? "تم تجهيز \(task.index) من \(task.total)"
+                    : "\(ByteCountFormatter.string(fromByteCount: task.fileReceived, countStyle: .file)) من \(ByteCountFormatter.string(fromByteCount: task.fileBytes, countStyle: .file))"
                 )
                 .font(.caption2)
                 .foregroundColor(Theme.muted)
@@ -579,36 +579,26 @@ struct RootView: View {
 
     private func importPhotoItems(_ items: [PhotosPickerItem]) {
         guard !items.isEmpty else { return }
-        store.beginPreparing(name: "تجهيز الصور…", index: 1, total: items.count)
+        store.beginPreparing(name: "تجهيز الصور…", index: 0, total: items.count)
         Task {
             var imported: [URL] = []
-            for (index, item) in items.enumerated() {
-                await MainActor.run {
-                    store.beginPreparing(
-                        name: "تجهيز عنصر \(index + 1) من \(items.count)",
-                        index: index + 1,
-                        total: items.count
-                    )
+            await withTaskGroup(of: URL?.self) { group in
+                for item in items {
+                    group.addTask { await loadPhotoURL(item) }
                 }
-                let isMovie = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
-                if isMovie {
-                    if let movie = try? await item.loadTransferable(type: ImportedMovie.self) {
-                        imported.append(movie.url)
-                        continue
-                    }
-                } else if let image = try? await item.loadTransferable(type: ImportedImage.self) {
-                    imported.append(image.url)
-                    continue
-                }
-
-                // Fallback for items whose file representation isn't offered.
-                if let data = try? await item.loadTransferable(type: Data.self) {
-                    let ext = item.supportedContentTypes.first?.preferredFilenameExtension
-                        ?? (isMovie ? "mov" : "jpg")
-                    let url = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("tayyer-\(UUID().uuidString).\(ext)")
-                    if (try? data.write(to: url)) != nil {
+                var done = 0
+                for await url in group {
+                    done += 1
+                    if let url = url {
                         imported.append(url)
+                    }
+                    let current = done
+                    await MainActor.run {
+                        store.beginPreparing(
+                            name: "تجهيز الصور… \(current) من \(items.count)",
+                            index: current,
+                            total: items.count
+                        )
                     }
                 }
             }
@@ -622,6 +612,27 @@ struct RootView: View {
                 }
             }
         }
+    }
+
+    private func loadPhotoURL(_ item: PhotosPickerItem) async -> URL? {
+        let isMovie = item.supportedContentTypes.contains { $0.conforms(to: .movie) }
+        if isMovie, let movie = try? await item.loadTransferable(type: ImportedMovie.self) {
+            return movie.url
+        }
+        if !isMovie, let image = try? await item.loadTransferable(type: ImportedImage.self) {
+            return image.url
+        }
+        // Fallback for items whose file representation isn't offered.
+        if let data = try? await item.loadTransferable(type: Data.self) {
+            let ext = item.supportedContentTypes.first?.preferredFilenameExtension
+                ?? (isMovie ? "mov" : "jpg")
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("tayyer-\(UUID().uuidString).\(ext)")
+            if (try? data.write(to: url)) != nil {
+                return url
+            }
+        }
+        return nil
     }
 
     private func showToast(_ message: String) {
@@ -715,7 +726,7 @@ struct DocumentPicker: UIViewControllerRepresentable {
     var onCancel: () -> Void = {}
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false)
         picker.allowsMultipleSelection = true
         picker.shouldShowFileExtensions = true
         picker.delegate = context.coordinator

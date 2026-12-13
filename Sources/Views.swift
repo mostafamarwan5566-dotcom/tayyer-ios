@@ -33,6 +33,9 @@ struct RootView: View {
                 VStack(spacing: 16) {
                     header
                     serverCard
+                    if let incoming = store.incoming {
+                        incomingCard(incoming)
+                    }
                     outboxCard
                     inboxCard
                     if !store.clipboardText.isEmpty {
@@ -221,6 +224,47 @@ struct RootView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .stroke(Theme.line, lineWidth: 1)
+        )
+    }
+
+    // MARK: incoming
+
+    private func incomingCard(_ transfer: IncomingTransfer) -> some View {
+        let ratio = transfer.total > 0
+            ? min(1.0, Double(transfer.received) / Double(transfer.total))
+            : 0
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("بيستقبل ملف الآن", systemImage: "arrow.down.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white)
+                Spacer()
+                Text("\(Int(ratio * 100))%")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(Theme.accent)
+            }
+            Text(transfer.name)
+                .font(.caption)
+                .foregroundColor(Theme.muted)
+                .lineLimit(1)
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.08))
+                    Capsule()
+                        .fill(Theme.accent)
+                        .frame(width: max(6, geometry.size.width * ratio))
+                }
+            }
+            .frame(height: 6)
+            Text("\(ByteCountFormatter.string(fromByteCount: Int64(transfer.received), countStyle: .file)) من \(ByteCountFormatter.string(fromByteCount: Int64(transfer.total), countStyle: .file))")
+                .font(.caption2)
+                .foregroundColor(Theme.muted)
+        }
+        .padding(16)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Theme.accent.opacity(0.25), lineWidth: 1)
         )
     }
 

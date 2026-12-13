@@ -2,6 +2,12 @@ import Foundation
 import SwiftUI
 import UIKit
 
+struct IncomingTransfer: Equatable {
+    let name: String
+    let received: Int
+    let total: Int
+}
+
 final class TransferStore: ObservableObject {
     @Published private(set) var outbox: [TransferFile] = []
     @Published private(set) var inbox: [TransferFile] = []
@@ -10,14 +16,19 @@ final class TransferStore: ObservableObject {
     @Published var pin = ""
     @Published var port: UInt16 = 8787
     @Published var errorMessage: String?
+    @Published var incoming: IncomingTransfer?
 
     let server = LocalServer()
     private var wantsServer = false
-    private var paused = false
 
     init() {
         server.onUpload = { [weak self] _ in
+            self?.incoming = nil
             self?.refresh()
+        }
+        server.onUploadProgress = { [weak self] name, received, total in
+            guard let self = self, total > 0 else { return }
+            self.incoming = IncomingTransfer(name: name, received: received, total: total)
         }
         server.onText = { [weak self] text in
             guard let self = self else { return }
@@ -44,7 +55,6 @@ final class TransferStore: ObservableObject {
     func start() {
         guard !isRunning else { return }
         wantsServer = true
-        paused = false
         pin = String(format: "%04d", Int.random(in: 0...9999))
         server.start(pin: pin) { [weak self] port in
             DispatchQueue.main.async {
@@ -54,6 +64,7 @@ final class TransferStore: ObservableObject {
                     self.isRunning = true
                     self.errorMessage = nil
                     UIApplication.shared.isIdleTimerDisabled = true
+                    ServerKeepAlive.shared.start()
                 } else {
                     self.errorMessage = "مش قادر أشغّل السيرفر. اتأكد إن الواي فاي شغال وجرّب تانى."
                 }
@@ -63,23 +74,18 @@ final class TransferStore: ObservableObject {
 
     func stop() {
         wantsServer = false
-        paused = false
         isRunning = false
         server.stop()
+        ServerKeepAlive.shared.stop()
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
-    /// iOS suspends the listener in the background. Pause it ourselves and
-    /// restore it on the same port/PIN so the QR link stays valid.
     func handleBackground() {
-        guard wantsServer, isRunning, !paused else { return }
-        paused = true
-        server.pause()
+        // The silent audio session keeps the listener alive in the background.
     }
 
     func handleForeground() {
-        guard wantsServer, paused else { return }
-        paused = false
+        guard wantsServer, isRunning, !server.isListening else { return }
         server.resume { [weak self] bound in
             DispatchQueue.main.async {
                 guard let self = self else { return }
@@ -89,6 +95,7 @@ final class TransferStore: ObservableObject {
                     self.errorMessage = "السيرفر وقف. اقفله وشغّله تانى من الزرار."
                     self.isRunning = false
                     UIApplication.shared.isIdleTimerDisabled = false
+                    ServerKeepAlive.shared.stop()
                 }
             }
         }

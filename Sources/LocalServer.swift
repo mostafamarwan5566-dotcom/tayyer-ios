@@ -14,6 +14,7 @@ final class LocalServer {
     private(set) var isListening = false
 
     var onUpload: ((TransferFile) -> Void)?
+    var onUploadProgress: ((String, Int, Int) -> Void)?
     var onText: ((String) -> Void)?
 
     func start(pin: String, completion: @escaping (UInt16?) -> Void) {
@@ -83,6 +84,12 @@ final class LocalServer {
 
     func deliverUpload(_ file: TransferFile) {
         DispatchQueue.main.async { [weak self] in self?.onUpload?(file) }
+    }
+
+    func deliverUploadProgress(name: String, received: Int, total: Int) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onUploadProgress?(name, received, total)
+        }
     }
 
     func deliverText(_ text: String) {
@@ -169,6 +176,7 @@ final class HTTPConnection {
     private var headersDone = false
     private var responded = false
     private var closed = false
+    private var stopReading = false
 
     private var method = ""
     private var path = ""
@@ -179,6 +187,8 @@ final class HTTPConnection {
 
     private var uploadHandle: FileHandle?
     private var uploadTarget: URL?
+    private var uploadName = ""
+    private var lastProgressAt = Date.distantPast
     private var textData = Data()
 
     init(connection: NWConnection, server: LocalServer) {
@@ -212,16 +222,25 @@ final class HTTPConnection {
     // MARK: - receiving
 
     private func receive() {
+        guard !stopReading, !closed else { return }
         connection.receive(minimumIncompleteLength: 1, maximumLength: 128 * 1024) { [weak self] data, _, isComplete, error in
             guard let self = self, !self.closed else { return }
             if let data = data, !data.isEmpty {
                 self.consume(data)
             }
-            if error != nil || isComplete {
+            if error != nil {
                 self.close()
                 return
             }
-            if !self.closed {
+            if isComplete {
+                // A GET is answered without reading more, so a half-closed
+                // request must not tear down the response we are streaming.
+                if !self.stopReading {
+                    self.close()
+                }
+                return
+            }
+            if !self.closed && !self.stopReading {
                 self.receive()
             }
         }
@@ -244,6 +263,14 @@ final class HTTPConnection {
                 return
             }
             headersDone = true
+            if let expect = headers["expect"], expect.lowercased().contains("100-continue") {
+                connection.send(
+                    content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8),
+                    contentContext: .defaultMessage,
+                    isComplete: false,
+                    completion: .contentProcessed { _ in }
+                )
+            }
             route()
             if !closed, !body.isEmpty {
                 consumeBody(body)
@@ -291,6 +318,7 @@ final class HTTPConnection {
 
     private func route() {
         if method == "GET" || method == "HEAD" {
+            stopReading = true
             guard server.isAuthorized(query) else {
                 if path == "/" || path == "" || path == "/index.html" {
                     let html = WebPage.html.data(using: .utf8) ?? Data()
@@ -352,6 +380,15 @@ final class HTTPConnection {
             if take > 0 {
                 try? handle.write(contentsOf: data.prefix(take))
                 bodyRead += take
+                let now = Date()
+                if now.timeIntervalSince(lastProgressAt) > 0.2 || bodyRead >= contentLength {
+                    lastProgressAt = now
+                    server.deliverUploadProgress(
+                        name: uploadName,
+                        received: bodyRead,
+                        total: contentLength
+                    )
+                }
             }
             if bodyRead >= contentLength {
                 finishUpload()
@@ -390,6 +427,7 @@ final class HTTPConnection {
         }
         uploadHandle = handle
         uploadTarget = target
+        uploadName = name
         if contentLength <= 0 {
             finishUpload()
         }
@@ -457,10 +495,16 @@ final class HTTPConnection {
         if partial {
             head += "Content-Range: bytes \(start)-\(end)/\(size)\r\n"
         }
+        if let dl = query["dl"], dl == "1" {
+            let encoded = url.lastPathComponent
+                .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "file"
+            head += "Content-Disposition: attachment; filename*=UTF-8''\(encoded)\r\n"
+        }
         head += "Cache-Control: no-store\r\n"
         head += "Connection: close\r\n\r\n"
 
         responded = true
+        stopReading = true
         connection.send(content: Data(head.utf8), contentContext: .defaultMessage, isComplete: false,
                         completion: .contentProcessed { [weak self] error in
             guard let self = self else { return }
@@ -520,6 +564,7 @@ final class HTTPConnection {
     private func respond(_ status: Int, _ reason: String, _ headers: [(String, String)], body: Data) {
         guard !responded else { return }
         responded = true
+        stopReading = true
         var head = "HTTP/1.1 \(status) \(reason)\r\n"
         for (key, value) in headers {
             head += "\(key): \(value)\r\n"

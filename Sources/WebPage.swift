@@ -314,12 +314,18 @@ enum WebPage {
         const ok = xhr.status >= 200 && xhr.status < 300;
         ui.row.classList.add(ok ? 'done' : 'fail');
         ui.fill.style.width = '100%';
-        ui.percent.textContent = ok ? 'خلص' : 'فشل';
+        if (ok) {
+          ui.percent.textContent = 'خلص';
+        } else if (xhr.status === 403) {
+          ui.percent.textContent = 'كود غلط';
+        } else {
+          ui.percent.textContent = 'فشل ' + xhr.status;
+        }
         resolve();
       };
       xhr.onerror = () => {
         ui.row.classList.add('fail');
-        ui.percent.textContent = 'فشل';
+        ui.percent.textContent = 'فشل اتصال';
         resolve();
       };
       xhr.send(file);

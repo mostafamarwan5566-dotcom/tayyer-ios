@@ -302,6 +302,26 @@ enum WebPage {
 
   const CHUNK_SIZE = 4 * 1024 * 1024;
   const MAX_TRIES = 6;
+  const FAIL_TEXT = {
+    'no space': 'مساحة الآيفون مش كفاية',
+    'cannot write': 'تعذّر الحفظ على الآيفون',
+    'cannot create': 'تعذّر إنشاء الملف على الآيفون',
+    'cannot seek': 'تعذّر تجهيز الملف على الآيفون',
+    'cannot save': 'تعذّر حفظ الملف على الآيفون',
+    'bad chunk': 'خطأ في الرفع',
+    'bad chunk size': 'خطأ في حجم الرفع',
+  };
+
+  function failureText(status, body) {
+    if (status === 507) return 'مساحة الآيفون مش كفاية';
+    const code = body && body.error;
+    let text = code && FAIL_TEXT[code] ? FAIL_TEXT[code] : (status ? 'فشل ' + status : 'فشل اتصال');
+    if (body && body.detail && code !== 'no space') {
+      const detail = String(body.detail);
+      if (detail) text += ' — ' + detail.slice(0, 90);
+    }
+    return text;
+  }
 
   function uploadId() {
     let id = Date.now().toString(36);
@@ -364,7 +384,7 @@ enum WebPage {
       } else if (empty.status === 403) {
         markFail('كود غلط');
       } else {
-        markFail(empty.status ? 'فشل ' + empty.status : 'فشل اتصال');
+        markFail(failureText(empty.status, empty.body));
       }
       return;
     }
@@ -407,9 +427,13 @@ enum WebPage {
         show(offset / total, 'استكمال…');
         continue;
       }
+      if (result.status !== 0) {
+        markFail(failureText(result.status, body));
+        return;
+      }
       errors += 1;
       if (errors >= MAX_TRIES) {
-        markFail(result.status ? 'فشل ' + result.status : 'فشل اتصال');
+        markFail('فشل اتصال');
         return;
       }
       show(offset / total, 'إعادة المحاولة…');

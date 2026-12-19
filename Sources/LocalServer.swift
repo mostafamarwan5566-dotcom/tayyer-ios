@@ -18,11 +18,30 @@ final class LocalServer {
     var onUploadProgress: ((String, Int, Int) -> Void)?
     var onText: ((String) -> Void)?
 
-    static var uploadPartsDirectory: URL {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tayyer-upload-parts", isDirectory: true)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
+    static func partURL(uid: String) -> URL {
+        // Keep partial uploads next to their final destination (hidden from
+        // the file lists) so finishing an upload is a same-folder rename.
+        Paths.inbox.appendingPathComponent(".tayyer-\(uid).part")
+    }
+
+    static func availableCapacity() -> Int64 {
+        let url = Paths.inbox.resolvingSymlinksInPath()
+        var lowest: Int64 = -1
+        func merge(_ capacity: Int64) {
+            guard capacity > 0 else { return }
+            if lowest < 0 || capacity < lowest {
+                lowest = capacity
+            }
+        }
+        if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+           let capacity = values.volumeAvailableCapacity {
+            merge(Int64(capacity))
+        }
+        if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let capacity = values.volumeAvailableCapacityForImportantUsage {
+            merge(capacity)
+        }
+        return lowest
     }
 
     func completedChunkName(_ uid: String) -> String? {
@@ -37,13 +56,14 @@ final class LocalServer {
     }
 
     private func cleanupOldParts() {
-        let dir = LocalServer.uploadPartsDirectory
         guard let items = try? FileManager.default.contentsOfDirectory(
-            at: dir,
+            at: Paths.inbox,
             includingPropertiesForKeys: [.contentModificationDateKey]
         ) else { return }
         let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
         for item in items {
+            let name = item.lastPathComponent
+            guard name.hasPrefix(".tayyer-"), name.hasSuffix(".part") else { continue }
             let date = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
             if date < cutoff {
                 try? FileManager.default.removeItem(at: item)
@@ -457,7 +477,18 @@ final class HTTPConnection {
                 do {
                     try handle.write(contentsOf: data.prefix(take))
                 } catch {
-                    abortUpload()
+                    let ns = error as NSError
+                    let noSpace = (ns.domain == NSCocoaErrorDomain && ns.code == NSFileWriteOutOfSpaceError)
+                        || (ns.domain == NSPOSIXErrorDomain && (ns.code == Int(ENOSPC) || ns.code == Int(EDQUOT)))
+                    if noSpace {
+                        failUpload(afterConsuming: take, status: 507, payload: ["error": "no space"])
+                    } else {
+                        failUpload(
+                            afterConsuming: take,
+                            status: 500,
+                            payload: ["error": "cannot write", "detail": error.localizedDescription]
+                        )
+                    }
                     return
                 }
                 bodyRead += take
@@ -506,6 +537,11 @@ final class HTTPConnection {
             respondOrDrain(400, ["error": "bad name"])
             return
         }
+        let available = LocalServer.availableCapacity()
+        if available >= 0, contentLength > 0, Int64(contentLength) > available {
+            respondOrDrain(507, ["error": "no space", "available": available, "needed": contentLength])
+            return
+        }
         let target = Paths.unique(in: Paths.inbox, name: name)
         FileManager.default.createFile(atPath: target.path, contents: nil)
         guard let handle = try? FileHandle(forWritingTo: target) else {
@@ -533,7 +569,10 @@ final class HTTPConnection {
         respondJSON(200, ["ok": true, "name": target.lastPathComponent])
     }
 
-    private func abortUpload() {
+    /// Cleans up a failed upload and replies only after the rest of the
+    /// request body has been read, so browsers reliably receive the error
+    /// response instead of a connection reset.
+    private func failUpload(afterConsuming consumed: Int, status: Int, payload: [String: Any]) {
         try? uploadHandle?.close()
         uploadHandle = nil
         if let target = uploadTarget {
@@ -545,7 +584,14 @@ final class HTTPConnection {
         }
         chunkPart = nil
         chunkTotal = 0
-        respondJSON(500, ["error": "cannot write"])
+        bodyRead += consumed
+        if bodyRead >= contentLength {
+            discardBody = false
+            respondJSON(status, payload)
+            return
+        }
+        pendingResponse = (status, payload)
+        discardBody = true
     }
 
     // MARK: resumable chunked uploads
@@ -584,11 +630,19 @@ final class HTTPConnection {
             respondOrDrain(400, ["error": "bad chunk size"])
             return
         }
-        let parts = LocalServer.uploadPartsDirectory
-        let part = parts.appendingPathComponent(uid + ".part")
+        let part = LocalServer.partURL(uid: uid)
         let existing = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? NSNumber)?.intValue) ?? 0
         if offset > existing {
             respondOrDrain(409, ["error": "offset gap", "received": existing])
+            return
+        }
+        let needed = Int64(max(0, total - existing))
+        let available = LocalServer.availableCapacity()
+        if available >= 0, needed > available {
+            // Free the partial file so the space can be reused after the
+            // user clears room; the next attempt starts with a fresh uid.
+            try? FileManager.default.removeItem(at: part)
+            respondOrDrain(507, ["error": "no space", "available": available, "needed": needed])
             return
         }
         if !FileManager.default.fileExists(atPath: part.path) {
@@ -605,7 +659,7 @@ final class HTTPConnection {
             try handle.seek(toOffset: UInt64(offset))
         } catch {
             try? handle.close()
-            respondOrDrain(500, ["error": "cannot seek"])
+            respondOrDrain(500, ["error": "cannot seek", "detail": error.localizedDescription])
             return
         }
         uploadHandle = handle
@@ -633,8 +687,16 @@ final class HTTPConnection {
             do {
                 try FileManager.default.moveItem(at: part, to: target)
             } catch {
-                respondJSON(500, ["error": "cannot save"])
-                return
+                do {
+                    try FileManager.default.copyItem(at: part, to: target)
+                    try? FileManager.default.removeItem(at: part)
+                } catch let copyError {
+                    respondJSON(500, [
+                        "error": "cannot save",
+                        "detail": "\(error.localizedDescription) / \(copyError.localizedDescription)",
+                    ])
+                    return
+                }
             }
             server.rememberCompletedChunk(chunkUID, name: target.lastPathComponent)
             let file = TransferFile(url: target)
@@ -823,6 +885,7 @@ final class HTTPConnection {
         case 416: return "Range Not Satisfiable"
         case 431: return "Request Header Fields Too Large"
         case 500: return "Internal Server Error"
+        case 507: return "Insufficient Storage"
         default: return "Error"
         }
     }

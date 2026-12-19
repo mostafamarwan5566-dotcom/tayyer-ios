@@ -71,7 +71,16 @@ final class ServerKeepAlive {
         appendLE16(16, to: &data)
         data.append(contentsOf: Array("data".utf8))
         appendLE32(dataSize, to: &data)
-        data.append(Data(count: Int(dataSize)))
+        // Near-silent tone (amplitude 2/32768): inaudible, but never digital
+        // zero — keeps the background audio session genuinely active.
+        var samples = Data(capacity: Int(dataSize))
+        let sampleCount = Int(sampleRate * seconds)
+        for index in 0..<sampleCount {
+            let phase = 2.0 * Double.pi * 440.0 * Double(index) / Double(sampleRate)
+            let value = Int16((sin(phase) * 2.0).rounded())
+            appendLE16(UInt16(bitPattern: value), to: &samples)
+        }
+        data.append(samples)
         try data.write(to: url)
         return url
     }

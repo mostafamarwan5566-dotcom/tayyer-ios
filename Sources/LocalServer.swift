@@ -9,6 +9,7 @@ final class LocalServer {
 
     private var listener: NWListener?
     private var connections: [ObjectIdentifier: HTTPConnection] = [:]
+    private var completedChunks: [String: String] = [:]
     private(set) var port: UInt16 = 8787
     private(set) var pin: String = ""
     private(set) var isListening = false
@@ -17,9 +18,44 @@ final class LocalServer {
     var onUploadProgress: ((String, Int, Int) -> Void)?
     var onText: ((String) -> Void)?
 
+    static var uploadPartsDirectory: URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tayyer-upload-parts", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    func completedChunkName(_ uid: String) -> String? {
+        completedChunks[uid]
+    }
+
+    func rememberCompletedChunk(_ uid: String, name: String) {
+        if completedChunks.count > 400 {
+            completedChunks.removeAll()
+        }
+        completedChunks[uid] = name
+    }
+
+    private func cleanupOldParts() {
+        let dir = LocalServer.uploadPartsDirectory
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
+        for item in items {
+            let date = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+            if date < cutoff {
+                try? FileManager.default.removeItem(at: item)
+            }
+        }
+    }
+
     func start(pin: String, completion: @escaping (UInt16?) -> Void) {
         stop()
         self.pin = pin
+        completedChunks.removeAll()
+        cleanupOldParts()
         listen(ports: Array(8787...8799), pin: pin, completion: completion)
     }
 
@@ -188,6 +224,14 @@ final class HTTPConnection {
     private var uploadHandle: FileHandle?
     private var uploadTarget: URL?
     private var uploadName = ""
+    private var chunkUID = ""
+    private var chunkPart: URL?
+    private var chunkName = ""
+    private var chunkOffset = 0
+    private var chunkTotal = 0
+    private var discardBody = false
+    private var pendingCompletedName = ""
+    private var pendingResponse: (status: Int, object: [String: Any])?
     private var streamHandle: FileHandle?
     private var lastProgressAt = Date.distantPast
     private var textData = Data()
@@ -215,6 +259,11 @@ final class HTTPConnection {
         closed = true
         try? uploadHandle?.close()
         uploadHandle = nil
+        if let target = uploadTarget {
+            // A single-request upload that never finished is truncated; drop it.
+            try? FileManager.default.removeItem(at: target)
+        }
+        uploadTarget = nil
         try? streamHandle?.close()
         streamHandle = nil
         connection.cancel()
@@ -268,7 +317,9 @@ final class HTTPConnection {
                 return
             }
             headersDone = true
-            if let expect = headers["expect"], expect.lowercased().contains("100-continue") {
+            route()
+            if !responded, !closed, contentLength > 0,
+               let expect = headers["expect"], expect.lowercased().contains("100-continue") {
                 connection.send(
                     content: Data("HTTP/1.1 100 Continue\r\n\r\n".utf8),
                     contentContext: .defaultMessage,
@@ -276,8 +327,7 @@ final class HTTPConnection {
                     completion: .contentProcessed { _ in }
                 )
             }
-            route()
-            if !closed, !body.isEmpty {
+            if !responded, !closed, !body.isEmpty {
                 consumeBody(body)
             }
         } else {
@@ -360,15 +410,17 @@ final class HTTPConnection {
         }
 
         guard server.isAuthorized(query) else {
-            respondJSON(403, ["error": "wrong code"])
+            respondOrDrain(403, ["error": "wrong code"])
             return
         }
 
         if method == "PUT", path.hasPrefix("/up/") {
             beginUpload(String(path.dropFirst(4)))
+        } else if method == "PUT", path == "/up-chunk" {
+            beginChunk()
         } else if method == "POST", path == "/text" {
             if contentLength <= 0 || contentLength > 2 * 1024 * 1024 {
-                respondJSON(413, ["error": "invalid size"])
+                respondOrDrain(413, ["error": "invalid size"])
                 return
             }
 
@@ -379,24 +431,54 @@ final class HTTPConnection {
 
     private func consumeBody(_ data: Data) {
         guard !closed else { return }
+        if discardBody {
+            let remaining = max(0, contentLength - bodyRead)
+            let take = min(data.count, remaining)
+            if take > 0 {
+                bodyRead += take
+            }
+            if bodyRead >= contentLength {
+                discardBody = false
+                if let pending = pendingResponse {
+                    pendingResponse = nil
+                    respondJSON(pending.status, pending.object)
+                } else if !pendingCompletedName.isEmpty {
+                    let doneName = pendingCompletedName
+                    pendingCompletedName = ""
+                    respondJSON(200, ["ok": true, "name": doneName, "received": chunkTotal])
+                }
+            }
+            return
+        }
         if let handle = uploadHandle {
             let remaining = max(0, contentLength - bodyRead)
             let take = min(data.count, remaining)
             if take > 0 {
-                try? handle.write(contentsOf: data.prefix(take))
+                do {
+                    try handle.write(contentsOf: data.prefix(take))
+                } catch {
+                    abortUpload()
+                    return
+                }
                 bodyRead += take
                 let now = Date()
                 if now.timeIntervalSince(lastProgressAt) > 0.2 || bodyRead >= contentLength {
                     lastProgressAt = now
+                    let totalForUI = chunkTotal > 0 ? chunkTotal : contentLength
+                    let receivedForUI = chunkOffset + bodyRead
                     server.deliverUploadProgress(
                         name: uploadName,
-                        received: bodyRead,
-                        total: contentLength
+                        received: receivedForUI,
+                        total: totalForUI
                     )
                 }
             }
             if bodyRead >= contentLength {
-                finishUpload()
+                if chunkTotal > 0 {
+                    finishChunk()
+                } else {
+                    finishUpload()
+                }
             }
             return
         }
@@ -421,13 +503,13 @@ final class HTTPConnection {
     private func beginUpload(_ rawName: String) {
         let name = Paths.sanitize(rawName)
         guard !name.isEmpty else {
-            respondJSON(400, ["error": "bad name"])
+            respondOrDrain(400, ["error": "bad name"])
             return
         }
         let target = Paths.unique(in: Paths.inbox, name: name)
         FileManager.default.createFile(atPath: target.path, contents: nil)
         guard let handle = try? FileHandle(forWritingTo: target) else {
-            respondJSON(500, ["error": "cannot write"])
+            respondOrDrain(500, ["error": "cannot write"])
             return
         }
         uploadHandle = handle
@@ -451,6 +533,118 @@ final class HTTPConnection {
         respondJSON(200, ["ok": true, "name": target.lastPathComponent])
     }
 
+    private func abortUpload() {
+        try? uploadHandle?.close()
+        uploadHandle = nil
+        if let target = uploadTarget {
+            try? FileManager.default.removeItem(at: target)
+        }
+        uploadTarget = nil
+        if let part = chunkPart {
+            try? FileManager.default.removeItem(at: part)
+        }
+        chunkPart = nil
+        chunkTotal = 0
+        respondJSON(500, ["error": "cannot write"])
+    }
+
+    // MARK: resumable chunked uploads
+
+    private func respondOrDrain(_ status: Int, _ object: [String: Any]) {
+        if (method == "PUT" || method == "POST"), contentLength > 0 {
+            pendingResponse = (status, object)
+            discardBody = true
+        } else {
+            respondJSON(status, object)
+        }
+    }
+
+    private func beginChunk() {
+        guard let uid = query["uid"], uid.range(of: "^[A-Za-z0-9_-]{6,64}$", options: .regularExpression) != nil,
+              let rawName = query["name"], !rawName.isEmpty, rawName.count <= 512,
+              let offsetText = query["offset"], let offset = Int(offsetText), offset >= 0,
+              let totalText = query["total"], let total = Int(totalText), total > 0, offset <= total else {
+            respondOrDrain(400, ["error": "bad chunk"])
+            return
+        }
+        if let doneName = server.completedChunkName(uid) {
+            // The final chunk may have been saved already and only its reply
+            // lost: swallow the retried body, then confirm the saved name.
+            uploadName = Paths.sanitize(rawName)
+            chunkTotal = total
+            if contentLength > 0 {
+                pendingCompletedName = doneName
+                discardBody = true
+            } else {
+                respondJSON(200, ["ok": true, "name": doneName, "received": total])
+            }
+            return
+        }
+        guard contentLength > 0, contentLength <= 32 * 1024 * 1024, offset + contentLength <= total else {
+            respondOrDrain(400, ["error": "bad chunk size"])
+            return
+        }
+        let parts = LocalServer.uploadPartsDirectory
+        let part = parts.appendingPathComponent(uid + ".part")
+        let existing = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? NSNumber)?.intValue) ?? 0
+        if offset > existing {
+            respondOrDrain(409, ["error": "offset gap", "received": existing])
+            return
+        }
+        if !FileManager.default.fileExists(atPath: part.path) {
+            guard FileManager.default.createFile(atPath: part.path, contents: nil) else {
+                respondOrDrain(500, ["error": "cannot create"])
+                return
+            }
+        }
+        guard let handle = try? FileHandle(forWritingTo: part) else {
+            respondOrDrain(500, ["error": "cannot write"])
+            return
+        }
+        do {
+            try handle.seek(toOffset: UInt64(offset))
+        } catch {
+            try? handle.close()
+            respondOrDrain(500, ["error": "cannot seek"])
+            return
+        }
+        uploadHandle = handle
+        chunkPart = part
+        chunkUID = uid
+        chunkName = rawName
+        uploadName = Paths.sanitize(rawName)
+        chunkOffset = offset
+        chunkTotal = total
+    }
+
+    private func finishChunk() {
+        try? uploadHandle?.close()
+        uploadHandle = nil
+        guard let part = chunkPart, chunkTotal > 0 else {
+            respondJSON(400, ["error": "no chunk"])
+            return
+        }
+        chunkPart = nil
+        let attrs = try? FileManager.default.attributesOfItem(atPath: part.path)
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        if size >= chunkTotal {
+            let safe = Paths.sanitize(chunkName)
+            let target = Paths.unique(in: Paths.inbox, name: safe)
+            do {
+                try FileManager.default.moveItem(at: part, to: target)
+            } catch {
+                respondJSON(500, ["error": "cannot save"])
+                return
+            }
+            server.rememberCompletedChunk(chunkUID, name: target.lastPathComponent)
+            let file = TransferFile(url: target)
+            server.deliverUpload(file)
+            respondJSON(200, ["ok": true, "name": target.lastPathComponent, "received": chunkTotal])
+        } else {
+            respondJSON(200, ["ok": true, "received": size])
+        }
+    }
+
     // MARK: - file streaming
 
     private func serveFile(_ rawName: String) {
@@ -468,23 +662,30 @@ final class HTTPConnection {
         var start = 0
         var end = size - 1
         var partial = false
+        var unsatisfiable = false
         if let range = headers["range"], range.hasPrefix("bytes=") {
             let spec = String(range.dropFirst("bytes=".count))
             let sides = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
             if sides.count == 2 {
-                if !sides[0].isEmpty, let value = Int(sides[0]), value >= 0, value < size {
-                    start = value
-                    if !sides[1].isEmpty, let last = Int(sides[1]) {
-                        end = min(last, size - 1)
+                let first = String(sides[0])
+                let last = String(sides[1])
+                if !first.isEmpty, let value = Int(first), value >= 0 {
+                    if value >= size {
+                        unsatisfiable = true
+                    } else {
+                        start = value
+                        if !last.isEmpty, let lastValue = Int(last), lastValue >= 0 {
+                            end = min(lastValue, size - 1)
+                        }
+                        partial = true
                     }
-                    partial = true
-                } else if sides[0].isEmpty, let suffix = Int(sides[1]) {
+                } else if first.isEmpty, let suffix = Int(last), suffix > 0 {
                     start = max(0, size - suffix)
                     partial = true
                 }
             }
         }
-        guard start <= end else {
+        guard !unsatisfiable, start <= end else {
             respond(416, "Range Not Satisfiable",
                     [("Content-Range", "bytes */\(size)")],
                     body: Data())
@@ -510,11 +711,18 @@ final class HTTPConnection {
 
         responded = true
         stopReading = true
-        connection.send(content: Data(head.utf8), contentContext: .defaultMessage, isComplete: false,
+        let headOnly = method == "HEAD"
+        connection.send(content: Data(head.utf8), contentContext: .defaultMessage, isComplete: headOnly,
                         completion: .contentProcessed { [weak self] error in
             guard let self = self else { return }
             if error != nil {
                 self.close()
+                return
+            }
+            if headOnly {
+                self.server.queue.asyncAfter(deadline: .now() + 0.2) {
+                    self.close()
+                }
                 return
             }
             self.stream(url: url, start: start, remaining: length)
@@ -595,7 +803,7 @@ final class HTTPConnection {
         head += "Connection: close\r\n\r\n"
         var packet = Data(head.utf8)
         packet.append(body)
-        connection.send(content: packet, contentContext: .finalMessage, isComplete: true,
+        connection.send(content: packet, contentContext: .defaultMessage, isComplete: true,
                         completion: .contentProcessed { [weak self] _ in
             guard let self = self else { return }
             self.server.queue.asyncAfter(deadline: .now() + 0.2) {

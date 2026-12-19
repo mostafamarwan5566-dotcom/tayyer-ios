@@ -1,4 +1,4 @@
-name: Tayyer
+﻿name: Tayyer
 options:
   bundleIdPrefix: com.tayyer
   createIntermediateGroups: true
@@ -9,8 +9,8 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     ENABLE_BITCODE: "NO"
-    MARKETING_VERSION: "1.0.6"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "1.0.7"
+    CURRENT_PROJECT_VERSION: "8"
 
 targets:
   Tayyer:
@@ -35,16 +35,16 @@ targets:
     info:
       path: Sources/Info.plist
       properties:
-        CFBundleDisplayName: طيّر
+        CFBundleDisplayName: Ø·ÙŠÙ‘Ø±
         CFBundleName: Tayyer
-        CFBundleShortVersionString: "1.0.6"
-        CFBundleVersion: "7"
+        CFBundleShortVersionString: "1.0.7"
+        CFBundleVersion: "8"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         UIApplicationSupportsIndirectInputEvents: true
         ITSAppUsesNonExemptEncryption: false
-        NSLocalNetworkUsageDescription: طيّر بيستخدم الشبكة المحلية عشان ينقل ملفاتك بين الآيفون والكمبيوتر أو أي جهاز تاني على نفس الواي فاي، من غير إنترنت ومن غير حساب.
+        NSLocalNetworkUsageDescription: Ø·ÙŠÙ‘Ø± Ø¨ÙŠØ³ØªØ®Ø¯Ù… Ø§Ù„Ø´Ø¨ÙƒØ© Ø§Ù„Ù…Ø­Ù„ÙŠØ© Ø¹Ø´Ø§Ù† ÙŠÙ†Ù‚Ù„ Ù…Ù„ÙØ§ØªÙƒ Ø¨ÙŠÙ† Ø§Ù„Ø¢ÙŠÙÙˆÙ† ÙˆØ§Ù„ÙƒÙ…Ø¨ÙŠÙˆØªØ± Ø£Ùˆ Ø£ÙŠ Ø¬Ù‡Ø§Ø² ØªØ§Ù†ÙŠ Ø¹Ù„Ù‰ Ù†ÙØ³ Ø§Ù„ÙˆØ§ÙŠ ÙØ§ÙŠØŒ Ù…Ù† ØºÙŠØ± Ø¥Ù†ØªØ±Ù†Øª ÙˆÙ…Ù† ØºÙŠØ± Ø­Ø³Ø§Ø¨.
         NSBonjourServices:
           - "_tayyer._tcp"
         UIBackgroundModes:
@@ -61,3 +61,4 @@ schemes:
       config: Debug
     archive:
       config: Release
+

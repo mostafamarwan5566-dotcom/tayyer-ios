@@ -300,36 +300,122 @@ enum WebPage {
     return { row, percent, fill };
   }
 
-  function upload(file) {
+  const CHUNK_SIZE = 4 * 1024 * 1024;
+  const MAX_TRIES = 6;
+
+  function uploadId() {
+    let id = Date.now().toString(36);
+    for (let i = 0; i < 3; i += 1) id += Math.random().toString(36).slice(2, 8);
+    return id.replace(/[^a-z0-9]/g, '') || 'upload';
+  }
+
+  function sendBlob(url, blob, onProgress) {
     return new Promise((resolve) => {
-      const ui = uploadRow(file.name);
       const xhr = new XMLHttpRequest();
-      xhr.open('PUT', '/up/' + encodeURIComponent(file.name) + '?k=' + encodeURIComponent(k));
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+      xhr.open('PUT', url);
+      xhr.timeout = 60000;
       xhr.upload.onprogress = (event) => {
-        const ratio = event.lengthComputable ? event.loaded / event.total : 0;
-        ui.fill.style.width = Math.round(ratio * 100) + '%';
-        ui.percent.textContent = Math.round(ratio * 100) + '%';
+        if (event.lengthComputable && onProgress) onProgress(event.loaded);
       };
       xhr.onload = () => {
-        const ok = xhr.status >= 200 && xhr.status < 300;
-        ui.row.classList.add(ok ? 'done' : 'fail');
-        ui.fill.style.width = '100%';
-        if (ok) {
-          ui.percent.textContent = 'خلص';
-        } else if (xhr.status === 403) {
-          ui.percent.textContent = 'كود غلط';
-        } else {
-          ui.percent.textContent = 'فشل ' + xhr.status;
+        let body = null;
+        try {
+          body = JSON.parse(xhr.responseText || '{}');
+        } catch (error) {
+          body = null;
         }
-        resolve();
+        finish({ status: xhr.status, body });
       };
-      xhr.onerror = () => {
-        ui.row.classList.add('fail');
-        ui.percent.textContent = 'فشل اتصال';
-        resolve();
-      };
-      xhr.send(file);
+      xhr.onerror = () => finish({ status: 0, body: null });
+      xhr.ontimeout = () => finish({ status: 0, body: null });
+      xhr.onabort = () => finish({ status: 0, body: null });
+      xhr.send(blob);
     });
+  }
+
+  async function upload(file) {
+    const ui = uploadRow(file.name);
+    const show = (ratio, label) => {
+      const percent = Math.max(0, Math.min(100, Math.round(ratio * 100)));
+      ui.fill.style.width = percent + '%';
+      ui.percent.textContent = label || percent + '%';
+    };
+    const markFail = (label) => {
+      ui.row.classList.add('fail');
+      ui.percent.textContent = label;
+    };
+    const markDone = () => {
+      ui.row.classList.add('done');
+      ui.fill.style.width = '100%';
+      ui.percent.textContent = 'خلص';
+    };
+
+    const total = file.size;
+    if (!total) {
+      const empty = await sendBlob('/up/' + encodeURIComponent(file.name) + '?k=' + encodeURIComponent(k), file, null);
+      if (empty.status >= 200 && empty.status < 300) {
+        markDone();
+      } else if (empty.status === 403) {
+        markFail('كود غلط');
+      } else {
+        markFail(empty.status ? 'فشل ' + empty.status : 'فشل اتصال');
+      }
+      return;
+    }
+
+    const uid = uploadId();
+    let offset = 0;
+    let errors = 0;
+    let restarts = 0;
+    while (offset < total) {
+      const end = Math.min(total, offset + CHUNK_SIZE);
+      const blob = file.slice(offset, end);
+      const url =
+        '/up-chunk?k=' + encodeURIComponent(k) +
+        '&uid=' + encodeURIComponent(uid) +
+        '&name=' + encodeURIComponent(file.name) +
+        '&offset=' + offset +
+        '&total=' + total;
+      const result = await sendBlob(url, blob, (loaded) => {
+        show((offset + Math.min(loaded, blob.size)) / total);
+      });
+      const body = result.body;
+      if (result.status === 403) {
+        markFail('كود غلط');
+        return;
+      }
+      if (body && body.ok) {
+        const received = Number(body.received) || 0;
+        if (received >= total) {
+          markDone();
+          return;
+        }
+        offset = received > offset ? Math.min(total, received) : end;
+        errors = 0;
+        show(offset / total);
+        continue;
+      }
+      if (result.status === 409 && body && typeof body.received === 'number' && restarts < 4) {
+        restarts += 1;
+        offset = Math.max(0, Math.min(total, Number(body.received) || 0));
+        show(offset / total, 'استكمال…');
+        continue;
+      }
+      errors += 1;
+      if (errors >= MAX_TRIES) {
+        markFail(result.status ? 'فشل ' + result.status : 'فشل اتصال');
+        return;
+      }
+      show(offset / total, 'إعادة المحاولة…');
+      await new Promise((resolve) => setTimeout(resolve, 350 * errors));
+    }
+    markDone();
   }
 
   async function uploadAll(files) {

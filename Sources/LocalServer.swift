@@ -188,6 +188,7 @@ final class HTTPConnection {
     private var uploadHandle: FileHandle?
     private var uploadTarget: URL?
     private var uploadName = ""
+    private var streamHandle: FileHandle?
     private var lastProgressAt = Date.distantPast
     private var textData = Data()
 
@@ -214,6 +215,8 @@ final class HTTPConnection {
         closed = true
         try? uploadHandle?.close()
         uploadHandle = nil
+        try? streamHandle?.close()
+        streamHandle = nil
         connection.cancel()
         onClose?()
         onClose = nil
@@ -523,13 +526,14 @@ final class HTTPConnection {
             close()
             return
         }
-        defer { try? handle.close() }
         do {
             try handle.seek(toOffset: UInt64(start))
         } catch {
+            try? handle.close()
             close()
             return
         }
+        streamHandle = handle
         sendChunk(handle: handle, remaining: remaining)
     }
 
@@ -547,7 +551,7 @@ final class HTTPConnection {
         let isLast = chunk.count >= remaining
         connection.send(
             content: chunk,
-            contentContext: isLast ? .finalMessage : .defaultMessage,
+            contentContext: .defaultMessage,
             isComplete: isLast,
             completion: .contentProcessed { [weak self] error in
                 guard let self = self, !self.closed else { return }
@@ -556,6 +560,8 @@ final class HTTPConnection {
                     return
                 }
                 if isLast {
+                    try? self.streamHandle?.close()
+                    self.streamHandle = nil
                     // Let the transport flush the final bytes before tearing
                     // the socket down; an immediate cancel can reset the
                     // stream and make browsers report a failed download.

@@ -21,11 +21,11 @@ final class LocalServer {
     static func partURL(uid: String) -> URL {
         // Keep partial uploads next to their final destination (hidden from
         // the file lists) so finishing an upload is a same-folder rename.
-        Paths.inbox.appendingPathComponent(".tayyer-\(uid).part")
+        Paths.received.appendingPathComponent(".tayyer-\(uid).part")
     }
 
     static func availableCapacity() -> Int64 {
-        let url = Paths.inbox.resolvingSymlinksInPath()
+        let url = Paths.received.resolvingSymlinksInPath()
         var lowest: Int64 = -1
         func merge(_ capacity: Int64) {
             guard capacity > 0 else { return }
@@ -57,7 +57,7 @@ final class LocalServer {
 
     private func cleanupOldParts() {
         guard let items = try? FileManager.default.contentsOfDirectory(
-            at: Paths.inbox,
+            at: Paths.received,
             includingPropertiesForKeys: [.contentModificationDateKey]
         ) else { return }
         let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
@@ -129,7 +129,7 @@ final class LocalServer {
 
     func resolveFile(_ name: String) -> URL? {
         let safe = Paths.sanitize(name)
-        for directory in [Paths.outbox, Paths.inbox] {
+        for directory in [Paths.outbox, Paths.received, Paths.inbox] {
             let url = directory.appendingPathComponent(safe)
             if FileManager.default.fileExists(atPath: url.path) {
                 return url
@@ -542,7 +542,7 @@ final class HTTPConnection {
             respondOrDrain(507, ["error": "no space", "available": available, "needed": contentLength])
             return
         }
-        let target = Paths.unique(in: Paths.inbox, name: name)
+        let target = Paths.unique(in: Paths.received, name: name)
         FileManager.default.createFile(atPath: target.path, contents: nil)
         guard let handle = try? FileHandle(forWritingTo: target) else {
             respondOrDrain(500, ["error": "cannot write"])
@@ -683,7 +683,7 @@ final class HTTPConnection {
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         if size >= chunkTotal {
             let safe = Paths.sanitize(chunkName)
-            let target = Paths.unique(in: Paths.inbox, name: safe)
+            let target = Paths.unique(in: Paths.received, name: safe)
             do {
                 try FileManager.default.moveItem(at: part, to: target)
             } catch {

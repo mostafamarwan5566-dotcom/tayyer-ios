@@ -47,6 +47,13 @@ enum Paths {
     }
 
     static var outbox: URL { directory("Outbox") }
+
+    /// Writable folder for files sent from the browser. The system's
+    /// Documents/Inbox is read-only for apps (only iOS may deliver files
+    /// there), so browser uploads must land elsewhere.
+    static var received: URL { directory("Received") }
+
+    /// System-delivered files (shared into Tayyer from other apps).
     static var inbox: URL { directory("Inbox") }
 
     static func directory(_ name: String) -> URL {

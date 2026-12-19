@@ -402,7 +402,7 @@ struct RootView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    FilesApp.openFolder(Paths.inbox) { success in
+                    FilesApp.openFolder(Paths.received) { success in
                         if !success { filesFailed = true }
                     }
                 } label: {

@@ -66,7 +66,11 @@ final class TransferStore: ObservableObject {
 
     func refresh() {
         outbox = Paths.files(in: Paths.outbox)
-        inbox = Paths.files(in: Paths.inbox)
+        let uploaded = Paths.files(in: Paths.received)
+        let shared = Paths.files(in: Paths.inbox)
+        inbox = (uploaded + shared).sorted {
+            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
     }
 
     // MARK: server

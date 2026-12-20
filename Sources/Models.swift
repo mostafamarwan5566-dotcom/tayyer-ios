@@ -6,9 +6,10 @@ import CoreTransferable
 
 struct TransferFile: Identifiable, Hashable {
     let url: URL
+    var displayPath: String? = nil
 
     var id: String { url.path }
-    var name: String { url.lastPathComponent }
+    var name: String { displayPath ?? url.lastPathComponent }
     var ext: String { url.pathExtension.lowercased() }
 
     var size: Int64 {
@@ -63,15 +64,61 @@ enum Paths {
     }
 
     static func files(in directory: URL) -> [TransferFile] {
-        let urls = (try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.fileSizeKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
-        return urls
-            .filter { !$0.hasDirectoryPath }
-            .map(TransferFile.init)
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let base = directory.standardizedFileURL
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .isDirectoryKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: base,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else { return [] }
+        var found: [TransferFile] = []
+        for case let url as URL in enumerator {
+            let name = url.lastPathComponent
+            if name.hasPrefix(".") { continue }
+            let values = try? url.resourceValues(forKeys: Set(keys))
+            if values?.isDirectory == true { continue }
+            if values?.isRegularFile == false { continue }
+            let display = relativeDisplay(of: url, in: base) ?? url.lastPathComponent
+            found.append(TransferFile(url: url, displayPath: display))
+        }
+        return found.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    static func relativeDisplay(of url: URL, in base: URL) -> String? {
+        let basePath = base.standardizedFileURL.path
+        let full = url.standardizedFileURL.path
+        guard full.hasPrefix(basePath + "/") else { return nil }
+        return String(full.dropFirst(basePath.count + 1))
+    }
+
+    /// Splits a browser-supplied relative path (`folder/sub/file.bin`) into
+    /// sanitized, traversal-free components.
+    static func sanitizedRelativeComponents(_ raw: String) -> [String]? {
+        let unified = raw.replacingOccurrences(of: "\\", with: "/")
+        let pieces = unified.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard !pieces.isEmpty, pieces.count <= 32 else { return nil }
+        var components: [String] = []
+        for piece in pieces {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed == "." || trimmed == ".." { return nil }
+            var clean = trimmed
+            clean = clean.replacingOccurrences(of: "/", with: "_")
+            clean = clean.replacingOccurrences(of: "\\", with: "_")
+            clean = clean.replacingOccurrences(of: ":", with: "_")
+            clean = clean.replacingOccurrences(of: "..", with: "_")
+            if clean.isEmpty || clean == "." { return nil }
+            components.append(String(clean.prefix(140)))
+        }
+        return components
+    }
+
+    static func directory(at base: URL, components: [String]) -> URL {
+        var url = base
+        for component in components {
+            url.appendPathComponent(component, isDirectory: true)
+        }
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
     }
 
     static func sanitize(_ raw: String) -> String {

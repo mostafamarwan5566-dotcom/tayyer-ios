@@ -180,6 +180,17 @@ struct RootView: View {
                     .buttonStyle(PillButtonStyle())
 
                     Button {
+                        if let url = store.url, let link = URL(string: url) {
+                            UIApplication.shared.open(link)
+                        }
+                    } label: {
+                        Label("افتح في المتصفح", systemImage: "safari")
+                    }
+                    .buttonStyle(PillButtonStyle())
+                }
+
+                HStack(spacing: 10) {
+                    Button {
                         store.refresh()
                         showToast("اتحدثت القايمة")
                     } label: {
@@ -363,7 +374,7 @@ struct RootView: View {
             }
 
             if store.outbox.isEmpty {
-                Text("ضيف فيديوهات أو صور أو أي ملفات من هنا. هتظهر على الكمبيوتر أول ما تفتح الرابط وتقدر تنزلها أو تشغلها مباشرة.")
+                Text("ضيف فيديوهات أو صور أو أي ملفات من هنا. هتظهر على الكمبيوتر أول ما تفتح الرابط — تقدر تنزلها أو تنزل الكل كملف ZIP واحد.")
                     .font(.caption)
                     .foregroundColor(Theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -421,7 +432,7 @@ struct RootView: View {
             }
 
             if store.inbox.isEmpty {
-                Text("أي ملف ترسله من المتصفح على الكمبيوتر أو الأندرويد هيظهر هنا، وتقدر تعاينه أو تشاركه من غير ما تفتح تطبيق الملفات.")
+                Text("أي ملف أو مجلد كامل تبعته من المتصفح على الكمبيوتر أو الأندرويد هيظهر هنا بنفس ترتيب المجلدات، وتقدر تعاينه أو تشاركه من غير ما تفتح تطبيق الملفات.")
                     .font(.caption)
                     .foregroundColor(Theme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -489,8 +500,9 @@ struct RootView: View {
                 .foregroundColor(.white)
             bullet("1", "شغّل الطيّر على الآيفون وخليك على نفس الواي فاي.")
             bullet("2", "صوّر الـ QR بأي كاميرا، أو اكتب الرابط في متصفح الكمبيوتر/الأندرويد.")
-            bullet("3", "نزّل ملفاتك أو ابعت ملفات ونصوص للآيفون — كله من المتصفح.")
-            Text("سيب تطبيق طيّر مفتوح أثناء النقل. الملفات بتتخزن في مجلد Tayyer وتقدر توصلها من تطبيق الملفات في أي وقت.")
+            bullet("3", "نزّل ملفاتك (أو مجلد كامل ZIP) أو ابعت ملفات ومجلدات كاملة ونصوص للآيفون — كله من المتصفح.")
+            bullet("4", "لو النت قطع أثناء رفع ملف، المتصفح بيكمّل تلقائيًا من نفس المكان من غير ما يبدأ من الأول.")
+            Text("سيب تطبيق طيّر مفتوح أثناء النقل. الملفات بتتخزن في مجلد Tayyer بنفس ترتيب المجلدات وتقدر توصلها من تطبيق الملفات في أي وقت.")
                 .font(.caption2)
                 .foregroundColor(Theme.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -537,7 +549,8 @@ struct RootView: View {
                     Text(file.name)
                         .font(.subheadline)
                         .foregroundColor(.white)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
                     Text(file.sizeText)
                         .font(.caption2)
                         .foregroundColor(Theme.muted)

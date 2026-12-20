@@ -128,10 +128,14 @@ final class LocalServer {
     }
 
     func resolveFile(_ name: String) -> URL? {
-        let safe = Paths.sanitize(name)
+        guard let parts = Paths.sanitizedRelativeComponents(name), !parts.isEmpty else { return nil }
         for directory in [Paths.outbox, Paths.received, Paths.inbox] {
-            let url = directory.appendingPathComponent(safe)
-            if FileManager.default.fileExists(atPath: url.path) {
+            var url = directory
+            for part in parts {
+                url.appendPathComponent(part)
+            }
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
                 return url
             }
         }
@@ -249,6 +253,9 @@ final class HTTPConnection {
     private var chunkName = ""
     private var chunkOffset = 0
     private var chunkTotal = 0
+    private var chunkRelDir: [String] = []
+    private var uploadDisplayPath = ""
+    private var tempFileToDelete: URL?
     private var discardBody = false
     private var pendingCompletedName = ""
     private var pendingResponse: (status: Int, object: [String: Any])?
@@ -286,6 +293,10 @@ final class HTTPConnection {
         uploadTarget = nil
         try? streamHandle?.close()
         streamHandle = nil
+        if let temp = tempFileToDelete {
+            try? FileManager.default.removeItem(at: temp)
+            tempFileToDelete = nil
+        }
         connection.cancel()
         onClose?()
         onClose = nil
@@ -409,8 +420,12 @@ final class HTTPConnection {
                 respond(200, "OK", [("Content-Type", "text/html; charset=utf-8")], body: html)
             case "/api/files":
                 let files = server.listOutbox().map { file -> [String: Any] in
-                    [
-                        "name": file.name,
+                    let rel = file.name
+                    let dir = (rel as NSString).deletingLastPathComponent
+                    return [
+                        "name": rel,
+                        "path": rel,
+                        "dir": dir == "." ? "" : dir,
                         "size": Int(file.size),
                         "video": file.isVideo,
                         "image": file.isImage,
@@ -418,6 +433,10 @@ final class HTTPConnection {
                     ]
                 }
                 respondJSON(200, ["files": files])
+            case "/up-status":
+                respondUploadStatus()
+            case "/zip":
+                serveZip()
             default:
                 if path.hasPrefix("/f/") {
                     let name = String(path.dropFirst(3))
@@ -532,17 +551,19 @@ final class HTTPConnection {
     // MARK: - uploads
 
     private func beginUpload(_ rawName: String) {
-        let name = Paths.sanitize(rawName)
-        guard !name.isEmpty else {
+        guard let components = Paths.sanitizedRelativeComponents(rawName), let baseName = components.last else {
             respondOrDrain(400, ["error": "bad name"])
             return
         }
+        let name = Paths.sanitize(baseName)
+        let directoryComponents = Array(components.dropLast())
         let available = LocalServer.availableCapacity()
         if available >= 0, contentLength > 0, Int64(contentLength) > available {
             respondOrDrain(507, ["error": "no space", "available": available, "needed": contentLength])
             return
         }
-        let target = Paths.unique(in: Paths.received, name: name)
+        let directory = Paths.directory(at: Paths.received, components: directoryComponents)
+        let target = Paths.unique(in: directory, name: name)
         FileManager.default.createFile(atPath: target.path, contents: nil)
         guard let handle = try? FileHandle(forWritingTo: target) else {
             respondOrDrain(500, ["error": "cannot write"])
@@ -550,7 +571,9 @@ final class HTTPConnection {
         }
         uploadHandle = handle
         uploadTarget = target
-        uploadName = name
+        let parts = directoryComponents + [target.lastPathComponent]
+        uploadDisplayPath = parts.joined(separator: "/")
+        uploadName = uploadDisplayPath
         if contentLength <= 0 {
             finishUpload()
         }
@@ -564,9 +587,12 @@ final class HTTPConnection {
             return
         }
         uploadTarget = nil
-        let file = TransferFile(url: target)
+        let display = uploadDisplayPath.isEmpty
+            ? (Paths.relativeDisplay(of: target, in: Paths.received) ?? target.lastPathComponent)
+            : uploadDisplayPath
+        let file = TransferFile(url: target, displayPath: display)
         server.deliverUpload(file)
-        respondJSON(200, ["ok": true, "name": target.lastPathComponent])
+        respondJSON(200, ["ok": true, "name": display])
     }
 
     /// Cleans up a failed upload and replies only after the rest of the
@@ -662,11 +688,23 @@ final class HTTPConnection {
             respondOrDrain(500, ["error": "cannot seek", "detail": error.localizedDescription])
             return
         }
+        let relRaw = query["path"] ?? ""
+        var relDir: [String] = []
+        if !relRaw.isEmpty {
+            guard let parsed = Paths.sanitizedRelativeComponents(relRaw) else {
+                try? handle.close()
+                respondOrDrain(400, ["error": "bad chunk"])
+                return
+            }
+            relDir = parsed
+        }
         uploadHandle = handle
         chunkPart = part
         chunkUID = uid
         chunkName = rawName
-        uploadName = Paths.sanitize(rawName)
+        chunkRelDir = relDir
+        let displayParts = relDir + [Paths.sanitize(rawName)]
+        uploadName = displayParts.joined(separator: "/")
         chunkOffset = offset
         chunkTotal = total
     }
@@ -683,7 +721,8 @@ final class HTTPConnection {
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         if size >= chunkTotal {
             let safe = Paths.sanitize(chunkName)
-            let target = Paths.unique(in: Paths.received, name: safe)
+            let directory = Paths.directory(at: Paths.received, components: chunkRelDir)
+            let target = Paths.unique(in: directory, name: safe)
             do {
                 try FileManager.default.moveItem(at: part, to: target)
             } catch {
@@ -698,13 +737,33 @@ final class HTTPConnection {
                     return
                 }
             }
-            server.rememberCompletedChunk(chunkUID, name: target.lastPathComponent)
-            let file = TransferFile(url: target)
+            let displayParts = chunkRelDir + [target.lastPathComponent]
+            let display = displayParts.joined(separator: "/")
+            server.rememberCompletedChunk(chunkUID, name: display)
+            let file = TransferFile(url: target, displayPath: display)
             server.deliverUpload(file)
-            respondJSON(200, ["ok": true, "name": target.lastPathComponent, "received": chunkTotal])
+            respondJSON(200, ["ok": true, "name": display, "received": chunkTotal])
         } else {
             respondJSON(200, ["ok": true, "received": size])
         }
+    }
+
+    private func respondUploadStatus() {
+        guard let uid = query["uid"],
+              uid.range(of: "^[A-Za-z0-9_-]{6,64}$", options: .regularExpression) != nil else {
+            respondJSON(400, ["error": "bad uid"])
+            return
+        }
+        if let done = server.completedChunkName(uid) {
+            let total = query["total"].flatMap { Int($0) } ?? 0
+            respondJSON(200, ["ok": true, "done": true, "name": done, "received": total])
+            return
+        }
+        let part = LocalServer.partURL(uid: uid)
+        let size = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? NSNumber)?.intValue) ?? 0
+        let total = query["total"].flatMap { Int($0) } ?? 0
+        let done = total > 0 && size >= total
+        respondJSON(200, ["ok": true, "done": done, "received": size])
     }
 
     // MARK: - file streaming
@@ -714,6 +773,60 @@ final class HTTPConnection {
             respondJSON(404, ["error": "not found"])
             return
         }
+        let forceDownload = query["dl"] == "1"
+        serveLocal(url: url, downloadName: url.lastPathComponent, forceDownload: forceDownload)
+    }
+
+    private func serveZip() {
+        let rawDir = query["dir"] ?? ""
+        var dirComponents: [String] = []
+        if !rawDir.isEmpty {
+            guard let parsed = Paths.sanitizedRelativeComponents(rawDir) else {
+                respondJSON(400, ["error": "bad dir"])
+                return
+            }
+            dirComponents = parsed
+        }
+        var items: [URL] = []
+        var zipName = "Tayyer-Files.zip"
+        if dirComponents.isEmpty {
+            let base = Paths.outbox
+            items = ((try? FileManager.default.contentsOfDirectory(
+                at: base,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []).filter { !$0.lastPathComponent.hasPrefix(".") }
+            if items.isEmpty {
+                respondJSON(404, ["error": "empty"])
+                return
+            }
+        } else {
+            var folder = Paths.outbox
+            for component in dirComponents {
+                folder.appendPathComponent(component)
+            }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue else {
+                respondJSON(404, ["error": "not found"])
+                return
+            }
+            items = [folder]
+            zipName = folder.lastPathComponent + ".zip"
+        }
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tayyer-zip-\(UUID().uuidString).zip")
+        do {
+            try ZipWriter.zip(items: items, to: temp, password: nil)
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            respondJSON(500, ["error": "cannot zip", "detail": error.localizedDescription])
+            return
+        }
+        tempFileToDelete = temp
+        serveLocal(url: temp, downloadName: zipName, forceDownload: true)
+    }
+
+    private func serveLocal(url: URL, downloadName: String, forceDownload: Bool) {
         let values = try? url.resourceValues(forKeys: [.fileSizeKey])
         let size = values?.fileSize ?? 0
         guard size > 0 else {
@@ -763,8 +876,8 @@ final class HTTPConnection {
         if partial {
             head += "Content-Range: bytes \(start)-\(end)/\(size)\r\n"
         }
-        if let dl = query["dl"], dl == "1" {
-            let encoded = url.lastPathComponent
+        if forceDownload {
+            let encoded = downloadName
                 .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "file"
             head += "Content-Disposition: attachment; filename*=UTF-8''\(encoded)\r\n"
         }

@@ -134,19 +134,25 @@ enum WebPage {
   <div id="content">
     <section class="card">
       <h2>ملفات من الآيفون <small id="count"></small></h2>
+      <div class="files" id="folders"></div>
       <div class="files" id="files"></div>
       <div class="empty" id="empty">لسه مفيش ملفات جاهزة. ضيف فيديوهات أو ملفات من تطبيق طيّر على الآيفون وهتظهر هنا فورًا.</div>
       <div class="row-buttons">
         <button class="btn ghost" id="refresh">تحديث القائمة</button>
+        <a class="btn" id="zipAll" href="#" hidden>تحميل الكل ZIP</a>
       </div>
     </section>
 
     <section class="card">
-      <h2>ابعت ملفات للآيفون <small>اسحب وأفلت</small></h2>
+      <h2>ابعت ملفات أو مجلدات للآيفون <small>اسحب وأفلت</small></h2>
       <div class="drop" id="drop">
-        <b>اسحب الملفات هنا</b>
+        <b>اسحب الملفات أو المجلدات هنا</b>
         <span>أو اضغط للاختيار — فيديو، صورة، PDF، أي ملف</span>
         <input type="file" id="pick" multiple hidden>
+      </div>
+      <div class="row-buttons">
+        <button class="btn ghost" id="pickFolderBtn">اختيار مجلد كامل (بنفس ترتيب المجلدات)</button>
+        <input type="file" id="pickFolder" webkitdirectory multiple hidden>
       </div>
       <div class="uploads" id="uploads"></div>
     </section>
@@ -173,6 +179,8 @@ enum WebPage {
   const k = params.get('k') || '';
   const $ = (id) => document.getElementById(id);
   const filesEl = $('files');
+  const foldersEl = $('folders');
+  const zipAllEl = $('zipAll');
   const emptyEl = $('empty');
   const countEl = $('count');
   const badEl = $('badCode');
@@ -215,10 +223,40 @@ enum WebPage {
 
   function render(files) {
     filesEl.replaceChildren();
+    foldersEl.replaceChildren();
     emptyEl.hidden = files.length > 0;
     countEl.textContent = files.length ? '(' + files.length + ')' : '';
+    if (zipAllEl) {
+      zipAllEl.hidden = files.length === 0;
+      zipAllEl.href = '/zip?k=' + encodeURIComponent(k) + '&t=' + Date.now();
+    }
+    const folderCounts = new Map();
     for (const file of files) {
-      const url = '/f/' + encodeURIComponent(file.name) + '?k=' + encodeURIComponent(k);
+      if (file.dir) folderCounts.set(file.dir, (folderCounts.get(file.dir) || 0) + 1);
+    }
+    for (const dir of Array.from(folderCounts.keys()).sort()) {
+      const row = document.createElement('div');
+      row.className = 'file';
+      const tag = document.createElement('div');
+      tag.className = 'tagkind';
+      tag.textContent = 'مجلد';
+      const meta = document.createElement('div');
+      meta.className = 'file-meta';
+      const name = document.createElement('b');
+      name.textContent = dir + '/';
+      const sub = document.createElement('span');
+      sub.textContent = folderCounts.get(dir) + ' ملف — نفس ترتيب المجلدات';
+      meta.append(name, sub);
+      const download = document.createElement('a');
+      download.className = 'btn';
+      download.href = '/zip?k=' + encodeURIComponent(k) + '&dir=' + encodeURIComponent(dir) + '&t=' + Date.now();
+      download.textContent = 'تحميل المجلد ZIP';
+      row.append(tag, meta, download);
+      foldersEl.append(row);
+    }
+    for (const file of files) {
+      const relPath = file.path || file.name;
+      const url = '/f/' + encodeURIComponent(relPath) + '?k=' + encodeURIComponent(k);
       const row = document.createElement('div');
       row.className = 'file';
 
@@ -229,7 +267,7 @@ enum WebPage {
       const meta = document.createElement('div');
       meta.className = 'file-meta';
       const name = document.createElement('b');
-      name.textContent = file.name;
+      name.textContent = relPath;
       const sub = document.createElement('span');
       sub.textContent = human(file.size);
       meta.append(name, sub);
@@ -301,7 +339,26 @@ enum WebPage {
   }
 
   const CHUNK_SIZE = 4 * 1024 * 1024;
-  const MAX_TRIES = 6;
+  const MAX_TRIES = 12;
+  const UPLOAD_STORE_KEY = 'tayyer.uploads.v1';
+
+  function loadUploadMap() {
+    try {
+      return JSON.parse(localStorage.getItem(UPLOAD_STORE_KEY) || '{}') || {};
+    } catch (error) {
+      return {};
+    }
+  }
+
+  function saveUploadMap(map) {
+    try {
+      localStorage.setItem(UPLOAD_STORE_KEY, JSON.stringify(map));
+    } catch (error) {}
+  }
+
+  function uploadKeyFor(file, relPath) {
+    return [relPath || file.name, file.size, file.lastModified || 0].join('|');
+  }
   const FAIL_TEXT = {
     'no space': 'مساحة الآيفون مش كفاية',
     'cannot write': 'تعذّر الحفظ على الآيفون',
@@ -359,8 +416,12 @@ enum WebPage {
     });
   }
 
-  async function upload(file) {
-    const ui = uploadRow(file.name);
+  async function upload(item) {
+    const file = item.file;
+    const relPath = item.relPath || file.name;
+    const slash = relPath.lastIndexOf('/');
+    const dirPath = slash > 0 ? relPath.slice(0, slash) : '';
+    const ui = uploadRow(relPath);
     const show = (ratio, label) => {
       const percent = Math.max(0, Math.min(100, Math.round(ratio * 100)));
       ui.fill.style.width = percent + '%';
@@ -378,7 +439,7 @@ enum WebPage {
 
     const total = file.size;
     if (!total) {
-      const empty = await sendBlob('/up/' + encodeURIComponent(file.name) + '?k=' + encodeURIComponent(k), file, null);
+      const empty = await sendBlob('/up/' + encodeURIComponent(relPath) + '?k=' + encodeURIComponent(k), file, null);
       if (empty.status >= 200 && empty.status < 300) {
         markDone();
       } else if (empty.status === 403) {
@@ -389,8 +450,45 @@ enum WebPage {
       return;
     }
 
-    const uid = uploadId();
+    const key = uploadKeyFor(file, relPath);
+    const map = loadUploadMap();
+    const uid = map[key] || uploadId();
+    map[key] = uid;
+    saveUploadMap(map);
+    const forgetUid = () => {
+      const latest = loadUploadMap();
+      delete latest[key];
+      saveUploadMap(latest);
+    };
+
     let offset = 0;
+    try {
+      const statusUrl =
+        '/up-status?k=' + encodeURIComponent(k) +
+        '&uid=' + encodeURIComponent(uid) +
+        '&total=' + total;
+      const statusResponse = await fetch(statusUrl, { cache: 'no-store' });
+      if (statusResponse.status === 403) {
+        markFail('كود غلط');
+        return;
+      }
+      if (statusResponse.ok) {
+        const status = await statusResponse.json();
+        if (status && status.done) {
+          forgetUid();
+          markDone();
+          return;
+        }
+        const received = Number(status && status.received) || 0;
+        if (received > 0) {
+          offset = Math.max(0, Math.min(total, received));
+          show(offset / total, 'استكمال تلقائي…');
+        }
+      }
+    } catch (error) {
+      // Offline right now: keep the uid and let the chunk loop retry.
+    }
+
     let errors = 0;
     let restarts = 0;
     while (offset < total) {
@@ -400,6 +498,7 @@ enum WebPage {
         '/up-chunk?k=' + encodeURIComponent(k) +
         '&uid=' + encodeURIComponent(uid) +
         '&name=' + encodeURIComponent(file.name) +
+        '&path=' + encodeURIComponent(dirPath) +
         '&offset=' + offset +
         '&total=' + total;
       const result = await sendBlob(url, blob, (loaded) => {
@@ -413,7 +512,9 @@ enum WebPage {
       if (body && body.ok) {
         const received = Number(body.received) || 0;
         if (received >= total) {
+          forgetUid();
           markDone();
+          load();
           return;
         }
         offset = received > offset ? Math.min(total, received) : end;
@@ -421,35 +522,52 @@ enum WebPage {
         show(offset / total);
         continue;
       }
-      if (result.status === 409 && body && typeof body.received === 'number' && restarts < 4) {
+      if (result.status === 409 && body && typeof body.received === 'number' && restarts < 8) {
         restarts += 1;
         offset = Math.max(0, Math.min(total, Number(body.received) || 0));
         show(offset / total, 'استكمال…');
         continue;
       }
       if (result.status !== 0) {
+        if (result.status === 507) forgetUid();
         markFail(failureText(result.status, body));
         return;
       }
       errors += 1;
       if (errors >= MAX_TRIES) {
-        markFail('فشل اتصال');
+        markFail('الاتصال قطع — أعد اختيار نفس الملف وهيكمّل تلقائيًا');
         return;
       }
-      show(offset / total, 'إعادة المحاولة…');
-      await new Promise((resolve) => setTimeout(resolve, 350 * errors));
+      show(offset / total, 'استكمال تلقائي…');
+      await new Promise((resolve) => setTimeout(resolve, Math.min(4000, 300 * Math.pow(1.7, errors))));
     }
+    forgetUid();
     markDone();
+    load();
   }
 
-  async function uploadAll(files) {
-    await Promise.all(files.map((file) => upload(file)));
+  async function uploadAll(items) {
+    await Promise.all(items.map((item) => upload(item)));
   }
 
   drop.addEventListener('click', () => pick.click());
   pick.addEventListener('change', () => {
-    uploadAll(Array.from(pick.files || []));
+    const items = Array.from(pick.files || []).map((file) => ({
+      file,
+      relPath: file.webkitRelativePath || file.name,
+    }));
+    if (items.length) uploadAll(items);
     pick.value = '';
+  });
+  const pickFolderEl = $('pickFolder');
+  $('pickFolderBtn').addEventListener('click', () => pickFolderEl.click());
+  pickFolderEl.addEventListener('change', () => {
+    const items = Array.from(pickFolderEl.files || []).map((file) => ({
+      file,
+      relPath: file.webkitRelativePath || file.name,
+    }));
+    if (items.length) uploadAll(items);
+    pickFolderEl.value = '';
   });
   ['dragenter', 'dragover'].forEach((name) =>
     drop.addEventListener(name, (event) => {
@@ -463,9 +581,60 @@ enum WebPage {
       drop.classList.remove('over');
     })
   );
+
+  async function collectDropped(dataTransfer) {
+    const entries = [];
+    const rawItems = dataTransfer && dataTransfer.items ? Array.from(dataTransfer.items) : [];
+    for (const item of rawItems) {
+      if (item.kind !== 'file') continue;
+      const entry = item.webkitGetAsEntry && item.webkitGetAsEntry();
+      if (entry) entries.push(entry);
+    }
+    const collected = [];
+    async function walk(entry, prefix) {
+      if (entry.isFile) {
+        const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+        collected.push({ file, relPath: (prefix ? prefix + '/' : '') + file.name });
+        return;
+      }
+      if (!entry.isDirectory) return;
+      const reader = entry.createReader();
+      const readBatch = () =>
+        new Promise((resolve, reject) => {
+          const all = [];
+          const next = () =>
+            reader.readEntries((batch) => {
+              if (!batch.length) return resolve(all);
+              all.push(...batch);
+              next();
+            }, reject);
+          next();
+        });
+      const children = await readBatch();
+      const nextPrefix = (prefix ? prefix + '/' : '') + entry.name;
+      for (const child of children) {
+        try {
+          await walk(child, nextPrefix);
+        } catch (error) {}
+      }
+    }
+    for (const entry of entries) {
+      try {
+        await walk(entry, '');
+      } catch (error) {}
+    }
+    if (collected.length) return collected;
+    return Array.from((dataTransfer && dataTransfer.files) || []).map((file) => ({
+      file,
+      relPath: file.webkitRelativePath || file.name,
+    }));
+  }
+
   drop.addEventListener('drop', (event) => {
-    const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
-    if (files.length) uploadAll(files);
+    event.preventDefault();
+    collectDropped(event.dataTransfer).then((items) => {
+      if (items.length) uploadAll(items);
+    });
   });
 
   // Text
